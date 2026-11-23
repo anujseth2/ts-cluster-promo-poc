@@ -43,6 +43,10 @@ from services.target_cascade import (
 )
 from services.table_matcher import column_signature
 from services.version_info import version_info, version_label
+from services.clusters import (
+    clusters_from_env, is_legacy, forbidden_pairs, allowed_directions, direction_label,
+    for_direction, save_for_direction, choices_key,
+)
 from services.joins import (
     model_joins, joins_using, match_join_names, join_key_impact, describe_impact,
     describe_join_block,
@@ -58,6 +62,12 @@ from services.nl_instructions import preview as nl_preview, promote as nl_promot
 from ui_feedback import render_feedback_panel, render_nl_panel
 
 load_dotenv(Path(__file__).parent / ".env")
+
+# The clusters this tool knows and the directions content may move between them (see
+# services/clusters). Without TS_CLUSTERS it is the original TS_SOURCE_* -> TS_TARGET_* pair.
+CLUSTERS = clusters_from_env(os.environ)
+_LEGACY = is_legacy(CLUSTERS)
+DIRECTIONS = allowed_directions(CLUSTERS, forbidden_pairs(os.environ))
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -738,14 +748,15 @@ def _recase_map(scoped_to_case: dict) -> dict:
 
 
 def _dbx_creds(side: str):
-    """(host, warehouse id, token) for reading a side's Databricks warehouse directly. The source
-    uses its own TS_SOURCE_DBX_* block, or the target's block when its own isn't filled in."""
+    """(host, warehouse id, token) for reading a side's Databricks warehouse directly, from the
+    chosen cluster's TS_<CLUSTER>_DBX_* block. The source falls back to the target's block when its
+    own isn't filled in."""
     def _block(s):
         return (opt_env(f"TS_{s}_DBX_HOST"), opt_env(f"TS_{s}_DBX_WAREHOUSE"),
                 opt_env(f"TS_{s}_DBX_TOKEN"))
-    creds = _block(side)
-    if side == "SOURCE" and not all(creds):
-        creds = _block("TARGET")
+    creds = _block(_prefix(side))
+    if side.upper() == "SOURCE" and not all(creds):
+        creds = _block(_prefix("target"))
     host, whid, tok = creds
     # The statements API needs a full URL; accept the bare workspace host too.
     if host and "://" not in host:
@@ -841,17 +852,40 @@ def _make_client(prefix: str) -> TSClient:
 
 
 @st.cache_resource
-def source_client() -> TSClient:
-    return _make_client("SOURCE")
-
-
-@st.cache_resource
-def target_client() -> TSClient:
-    c = _make_client("TARGET")
+def _client(prefix: str) -> TSClient:
+    """One client per cluster, whichever side of a promotion it is on today."""
+    c = _make_client(prefix)
     # Capture raw error responses as they happen — a failure is on disk the moment it occurs, so
     # debugging is "read the log", not "re-run every validate". Errors only, so it stays small.
     c.debug_raw_log = str(Path(__file__).parent / "logs" / "validate_raw.jsonl")
     return c
+
+
+def _direction():
+    return st.session_state.get("_direction") or DIRECTIONS[0]
+
+
+def _prefix(side: str) -> str:
+    """The env prefix of the cluster on this side ("source" or "target") of the chosen direction."""
+    name = _direction()[0 if side.lower() == "source" else 1]
+    return CLUSTERS[name]
+
+
+def _cluster_host(side: str) -> str:
+    return opt_env(f"TS_{_prefix(side)}_HOST")
+
+
+def source_client() -> TSClient:
+    return _client(_prefix("source"))
+
+
+def target_client() -> TSClient:
+    return _client(_prefix("target"))
+
+
+def _tcfg() -> dict:
+    """The current team's settings for the chosen direction (mappings are kept per direction)."""
+    return for_direction(teams[team_name], _direction(), _LEGACY)
 
 
 @st.cache_resource
@@ -914,7 +948,8 @@ def _running_version() -> str:
 
 
 # Which build this is, under the title so any screenshot shows it.
-st.caption(f"Running {_running_version()}")
+st.caption(f"Running {_running_version()}"
+           + ("" if _LEGACY else f" · promoting {direction_label(_direction())}"))
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 
@@ -933,18 +968,47 @@ with st.sidebar:
             # while the page silently went back to the first one, so a run could pick up another
             # team's tags and connections without anyone noticing.
             _keep_team = st.session_state.get("team_select")
+            _keep_dir = st.session_state.get("direction_select")
             for _k in list(st.session_state.keys()):
                 del st.session_state[_k]
             if _keep_team in teams:
                 st.session_state.team_select = _keep_team
+            if _keep_dir:
+                st.session_state.direction_select = _keep_dir
             st.session_state.step = 0
             st.rerun()
     st.divider()
+    if not _LEGACY:
+        st.header("Direction")
+        _dlabels = [direction_label(d) for d in DIRECTIONS]
+        if st.session_state.get("direction_select") not in _dlabels:
+            st.session_state.pop("direction_select", None)
+        _dl = st.selectbox("Promote from → to", _dlabels, key="direction_select",
+                           help="Which cluster the content comes from and which it goes to. "
+                                "Changing it starts a fresh promotion.")
+        _new_dir = DIRECTIONS[_dlabels.index(_dl)]
+        _blocked = sorted({" ↔ ".join(sorted(p)) for p in forbidden_pairs(os.environ)})
+        _hosts = [opt_env(f"TS_{CLUSTERS[n]}_HOST").replace("https://", "").rstrip("/")
+                  for n in _new_dir]
+        st.caption(f"`{_hosts[0]}` → `{_hosts[1]}`"
+                   + (f" · never: {', '.join(_blocked)}" if _blocked else ""))
+        # A run belongs to one direction: what was read, matched and validated came from those two
+        # clusters. Switching starts over, keeping the team and the new direction.
+        if st.session_state.get("_direction") not in (None, _new_dir):
+            _keep_team = st.session_state.get("team_select")
+            for _k in list(st.session_state.keys()):
+                if _k not in ("team_select", "direction_select"):
+                    del st.session_state[_k]
+            st.session_state._direction = _new_dir
+            st.session_state.step = 0
+            st.rerun()
+        st.session_state._direction = _new_dir
+        st.divider()
     st.header("Team")
     if st.session_state.get("team_select") not in teams:
         st.session_state.pop("team_select", None)
     team_name = st.selectbox("Select team", list(teams.keys()), key="team_select")
-    team_cfg  = teams[team_name]
+    team_cfg  = _tcfg()
     team_tags = team_cfg.get("tags", [])
     st.caption("Scope tag(s): " + (", ".join(f"`{t}`" for t in team_tags) or "_none set_"))
 
@@ -1055,24 +1119,22 @@ with st.sidebar:
         _before = (st.session_state.get("_export_conn_map"), st.session_state.get("_export_loc_map"))
         # Keep choices for connections and locations outside this selection; its rows override.
         _keep = {k: v for k, v in _saved_c.items() if k not in _conn_picks}
-        teams[team_name]["connection_map"] = {**_keep, **{k: v for k, v in _conn_picks.items() if v}}
-        # The mapping replaces the single source/target pair; blank them so an older reading of
-        # the config can't resurface underneath it.
-        teams[team_name]["source_connection"] = ""
-        teams[team_name]["target_connection"] = ""
         _locs_new = {k: v for k, v in _saved_loc.items() if k not in _loc_picks}
         _locs_new.update({k: v for k, v in _loc_picks.items() if all(v) and v != k})
         _loc_rows = []
         for _src_pair, _tgt_pair in sorted(_locs_new.items()):
             _loc_rows.append({"source_db": _src_pair[0], "source_schema": _src_pair[1],
                               "target_db": _tgt_pair[0], "target_schema": _tgt_pair[1]})
-        teams[team_name]["location_map"] = _loc_rows
-        # The per-pair rows replace the older separate database and schema renames.
-        teams[team_name]["db_map"] = {}
-        teams[team_name]["schema_map"] = {}
+        # Saved for this direction only. The mapping replaces the single source/target pair and the
+        # per-pair rows replace the older database and schema renames, so those are blanked where
+        # this direction keeps its settings, and an older reading can't resurface underneath.
+        teams[team_name] = save_for_direction(teams[team_name], _direction(), _LEGACY, {
+            "connection_map": {**_keep, **{k: v for k, v in _conn_picks.items() if v}},
+            "source_connection": "", "target_connection": "",
+            "location_map": _loc_rows, "db_map": {}, "schema_map": {}})
         save_teams(teams)
-        _after = (effective_map(teams[team_name], _found_c, _tnames),
-                  effective_locations(saved_locations(teams[team_name]), _sel_t))
+        _after = (effective_map(_tcfg(), _found_c, _tnames),
+                  effective_locations(saved_locations(_tcfg()), _sel_t))
         # A bundle prepared under the old choices is stale: prepare it again on the next page.
         if "transformed_items" in st.session_state and _after != _before:
             st.session_state._conn_dirty = True
@@ -1187,12 +1249,12 @@ def _prepare_bundle():
             # the saved choice, else a target connection with the same name.
             _found_conns = connections_in(items)
             _tgt_names, _tgt_names_err = _target_connection_names()
-            _cmap = effective_map(teams[team_name], _found_conns, _tgt_names)
+            _cmap = effective_map(_tcfg(), _found_conns, _tgt_names)
             st.session_state._export_conn_names = _found_conns
             st.session_state._export_conn_map = _cmap
             # database.schema as pairs: saved choices, else where the tables already are on the
             # target. The older separate renames still apply to anything neither covers.
-            _lmap = effective_locations(saved_locations(teams[team_name]),
+            _lmap = effective_locations(saved_locations(_tcfg()),
                                         st.session_state.get("_sel_tables") or {})
             st.session_state._export_loc_map = _lmap
             # Align promoted table columns to the TARGET warehouse's casing. Some warehouses bind
@@ -1201,8 +1263,8 @@ def _prepare_bundle():
             # (ThoughtSpot reads the warehouse with its stored credential — no secret needed, works
             # even when the table isn't a logical table on the target yet). Fall back to reading an
             # existing target logical table's casing if the connection can't be queried.
-            _dbm = teams[team_name].get("db_map", {})
-            _scm = teams[team_name].get("schema_map", {})
+            _dbm = _tcfg().get("db_map", {})
+            _scm = _tcfg().get("schema_map", {})
             _trm = st.session_state.get("table_remap", {})
             promoted, names = [], []
             for it in items:
@@ -1294,8 +1356,8 @@ def _prepare_bundle():
             st.write("③ Applying the data-layer transform (connection remap, obj_ids, column casing)…")
             transformed_items, warnings = transform_items(
                 items,
-                db_map=teams[team_name].get("db_map", {}),
-                schema_map=teams[team_name].get("schema_map", {}),
+                db_map=_tcfg().get("db_map", {}),
+                schema_map=_tcfg().get("schema_map", {}),
                 table_remap=st.session_state.get("table_remap", {}),
                 column_case_map=applied_case_map,
                 connection_map=_cmap,
@@ -1390,7 +1452,7 @@ if step == 0:
                         "recase_target_approved", "tc_recase_selected", "tc_drop_selected",
                         "_tc_case_to", "skip_columns", "prune_tables"):
                 st.session_state.pop(key, None)
-            _load_team_choices(team_name)
+            _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
 
     assets = st.session_state.get("assets", [])
     unsafe = []   # local: models/tables excluded but absent on target (blocks Next)
@@ -2326,10 +2388,11 @@ elif step == 2:
                 elif not all(_dbx_creds("SOURCE")):
                     st.error("The source read came back with **0 tables**. No Databricks credentials "
                              "are set, so it used the connection's own column read, which times out "
-                             "on hive_metastore. Fill in `TS_SOURCE_DBX_HOST`, "
-                             "`TS_SOURCE_DBX_WAREHOUSE` and `TS_SOURCE_DBX_TOKEN` in `.env` (or the "
-                             "TARGET block, which the source check uses when its own is blank), "
-                             "restart the app, then read again.")
+                             f"on hive_metastore. Fill in `TS_{_prefix('source')}_DBX_HOST`, "
+                             f"`TS_{_prefix('source')}_DBX_WAREHOUSE` and "
+                             f"`TS_{_prefix('source')}_DBX_TOKEN` in `.env` (or the target's "
+                             f"`TS_{_prefix('target')}_DBX_*` block, which the source check uses "
+                             "when its own is blank), restart the app, then read again.")
                 else:
                     st.error("The source read came back with **0 tables** and no error. Check the "
                              "promoted tables' database, schema and name exist in the source "
@@ -4174,7 +4237,7 @@ elif step == 3:
                             _nt = sum(1 for a in _acts if a["action"] == "remove_tiles")
                             _nd = sum(1 for a in _acts if a["action"] == "delete")
                             st.error(
-                                "**This will change `" + opt_env("TS_TARGET_HOST")
+                                "**This will change `" + _cluster_host("target")
                                 + f"`: {len(_acts)} object(s).** Every one's current TML is saved "
                                   "first, and the whole plan is validated against the target "
                                   "before a single write. There is no undo: the saved TML is the "
@@ -4302,7 +4365,7 @@ elif step == 3:
                                                           f"TML in `{_snapdir}` to put it back.")
                                                 break
                                     _log_target_delete(
-                                        opt_env("TS_TARGET_HOST"), team_name,
+                                        _cluster_host("target"), team_name,
                                         [{"id": a["id"], "name": a.get("name"), "type": a["type"],
                                           "action": a["action"],
                                           "author": _authors.get(a["id"], ""),
@@ -4854,7 +4917,7 @@ elif step == 3:
                         _cache[_key] = {}
                 _names = _cache[_key]
                 st.markdown("#### No edit access on the target")
-                st.error("The signed-in user can see these on `" + opt_env("TS_TARGET_HOST")
+                st.error("The signed-in user can see these on `" + _cluster_host("target")
                          + "` but not change them, so the import is refused. Nothing was changed.")
                 for _g in dict.fromkeys(_key):
                     st.markdown(f"- **{_names.get(_g, _g)}**")
@@ -5483,7 +5546,7 @@ elif step == 4:
                                        if r.get("id") in _dsel and not r.get("in_promotion")]
                             if _picked:
                                 st.error(f"**{len(_picked)} object(s) will be PERMANENTLY DELETED "
-                                         f"on `{opt_env('TS_TARGET_HOST')}`.** This cannot be "
+                                         f"on `{_cluster_host('target')}`.** This cannot be "
                                          "undone, and it removes someone else's work. Type "
                                          "**DELETE** to confirm.")
                                 _typed = st.text_input("Confirm deletion", key="tgt_del_confirm",
@@ -5510,7 +5573,7 @@ elif step == 4:
                                             _res[_r["id"]] = "deleted" if _okd else _detail
                                             _dl.write(("✓ " if _okd else "✗ ")
                                                       + f"{_r.get('name')}: {_res[_r['id']]}")
-                                        _log_target_delete(opt_env("TS_TARGET_HOST"), team_name,
+                                        _log_target_delete(_cluster_host("target"), team_name,
                                                            _picked, _res)
                                         _ok = sum(1 for v in _res.values() if v == "deleted")
                                         _dl.update(label=f"Deleted {_ok} of {len(_picked)} "
@@ -5841,8 +5904,8 @@ elif step == 5:
 
         dup_ct = int((success["change"] == "⚠ DUPLICATE").sum()) if not success.empty else 0
         # From → To header: which cluster/team this promotion moved between.
-        _src_h = opt_env("TS_SOURCE_HOST").replace("https://", "").rstrip("/") or "source"
-        _tgt_h = opt_env("TS_TARGET_HOST").replace("https://", "").rstrip("/") or "target"
+        _src_h = _cluster_host("source").replace("https://", "").rstrip("/") or "source"
+        _tgt_h = _cluster_host("target").replace("https://", "").rstrip("/") or "target"
         st.markdown(f"Promoted **{len(df)}** object(s):  `{_src_h}`  →  `{_tgt_h}`  ·  team **{team_name}**")
         # An all-or-nothing import rejects every object when one fails; those carry ThoughtSpot's
         # batch notice naming the real culprit. Count only the objects that failed on their own.
@@ -6178,4 +6241,4 @@ elif step == 5:
 
 
 # Remember this run's choices for the team, now that every page has had its say this run.
-_remember_choices(team_name)
+_remember_choices(choices_key(team_name, _direction(), _LEGACY))
