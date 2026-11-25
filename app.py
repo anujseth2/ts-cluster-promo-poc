@@ -862,7 +862,12 @@ def _client(prefix: str) -> TSClient:
 
 
 def _direction():
-    return st.session_state.get("_direction") or DIRECTIONS[0]
+    """The chosen (source, target). Read from the picker's own value when the run state has been
+    cleared (Reset, a new session), since the title line is drawn before the sidebar restores it."""
+    if st.session_state.get("_direction"):
+        return st.session_state["_direction"]
+    picked = st.session_state.get("direction_select")
+    return next((d for d in DIRECTIONS if direction_label(d) == picked), DIRECTIONS[0])
 
 
 def _prefix(side: str) -> str:
@@ -995,10 +1000,14 @@ with st.sidebar:
         # A run belongs to one direction: what was read, matched and validated came from those two
         # clusters. Switching starts over, keeping the team and the new direction.
         if st.session_state.get("_direction") not in (None, _new_dir):
+            # Set both back explicitly, as Reset does: this run stops before the team picker is
+            # drawn, and Streamlit drops the value of a widget a run never reached.
             _keep_team = st.session_state.get("team_select")
             for _k in list(st.session_state.keys()):
-                if _k not in ("team_select", "direction_select"):
-                    del st.session_state[_k]
+                del st.session_state[_k]
+            if _keep_team in teams:
+                st.session_state.team_select = _keep_team
+            st.session_state.direction_select = _dl
             st.session_state._direction = _new_dir
             st.session_state.step = 0
             st.rerun()
