@@ -10,6 +10,7 @@ Each org gets its own temporary Databricks connection (they are deleted again by
 
     python3 scripts/join_key_scenario.py --connections SOURCE:"JK Source" TARGET:"JK Target"
     python3 scripts/join_key_scenario.py --build SOURCE:"JK Source" [TARGET:"JK Target"]
+    python3 scripts/join_key_scenario.py --answer TARGET      # an answer built on transactionID
     python3 scripts/join_key_scenario.py --teardown SOURCE TARGET PROD
 
 A side is a .env prefix (TS_<SIDE>_HOST / _TOKEN / _DBX_*). --build lays the full content (with the
@@ -32,7 +33,9 @@ from services.ts_client import TSClient  # noqa: E402
 STATE = ROOT / "logs" / "join_key_connections.json"
 TAG = "jk-test"
 FACT, DIM, CUST, MODEL = "jk_sales", "jk_franchise", "jk_customers", "jk_model"
-TYPES = {FACT: "LOGICAL_TABLE", DIM: "LOGICAL_TABLE", CUST: "LOGICAL_TABLE", MODEL: "LOGICAL_TABLE"}
+ANSWER = "jk_txn_answer"
+TYPES = {FACT: "LOGICAL_TABLE", DIM: "LOGICAL_TABLE", CUST: "LOGICAL_TABLE", MODEL: "LOGICAL_TABLE",
+         ANSWER: "ANSWER"}
 
 
 def client(side):
@@ -138,10 +141,31 @@ def build(args):
     print(f"tagged {len(meta)} on {side}: HTTP {r.status_code}")
 
 
+def answer(args):
+    """An answer on the model that uses Transaction ID: what a promotion dropping the key breaks."""
+    cols = ["Transaction ID", "Customer State"]
+    for side in [a.strip().upper() for a in args]:
+        cl = client(side)
+        model = find(cl, MODEL)
+        if not model:
+            print(f"  {side}: no JK Sales Model; run --build first")
+            continue
+        tml = {"obj_id": ANSWER, "answer": {
+            "name": "JK Txn Answer",
+            "tables": [{"id": "JK Sales Model", "name": "JK Sales Model", "fqn": model[0][0]}],
+            "search_query": " ".join(f"[{c}]" for c in cols),
+            "answer_columns": [{"name": c} for c in cols],
+            "table": {"table_columns": [{"column_id": c} for c in cols],
+                      "ordered_column_ids": cols},
+            "display_mode": "TABLE_MODE"}}
+        for r in cl.import_tml([json.dumps(tml)], policy="ALL_OR_NONE"):
+            print(f"  {side} {r['status']:<7} {r['name']!r:<20} {(r.get('error') or '')[:200]}")
+
+
 def teardown(args):
     for side in [a.strip().upper() for a in args]:
         cl = client(side)
-        for oid in (MODEL, FACT, DIM, CUST):
+        for oid in (ANSWER, MODEL, FACT, DIM, CUST):
             for g, _ in find(cl, oid):
                 cl._session.post(f"{cl.host}/api/rest/2.0/metadata/delete",
                                  json={"metadata": [{"identifier": g, "type": TYPES[oid]}]}, timeout=60)
@@ -159,4 +183,5 @@ def teardown(args):
 
 
 if __name__ == "__main__":
-    {"--connections": connections, "--build": build, "--teardown": teardown}[sys.argv[1]](sys.argv[2:])
+    {"--connections": connections, "--build": build, "--answer": answer,
+     "--teardown": teardown}[sys.argv[1]](sys.argv[2:])

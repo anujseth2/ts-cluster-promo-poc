@@ -642,3 +642,64 @@ def test_a_join_key_that_holds_the_columns_own_table_on_is_refused():
         {"diagnosis_category"}, tml.get, lambda i: [],
         qualified={_F + "::diagnosis_category"})
     assert actions == [] and blocked and "cut that table off" in blocked[0]["reason"]
+
+
+# ── Git Operations: deleting whole dependents on the target ───────────────────────────────────
+# Before 2026-11-26 the "Delete N object(s) on the target" button deleted straight away, with no
+# copy kept. The clean-up already saved each object first; this path now does the same.
+
+def test_every_object_is_saved_before_the_first_delete():
+    from services.target_cascade import delete_after_snapshot
+    events = []
+    rows = [{"id": "a1", "name": "Answer One", "type": "ANSWER"},
+            {"id": "b2", "name": "Board Two", "type": "LIVEBOARD"}]
+
+    def _tml(i):
+        events.append(("read", i))
+        return f"tml of {i}"
+
+    def _write(n, t):
+        events.append(("save", n))
+        return f"/snap/{n}"
+
+    def _delete(kind, i):
+        events.append(("delete", kind, i))
+        return True, 204, ""
+
+    res, paths = delete_after_snapshot(rows, _tml, _write, _delete)
+    assert res == {"a1": "deleted", "b2": "deleted"}
+    assert paths == ["/snap/a1__Answer_One.tml", "/snap/b2__Board_Two.tml"]
+    first_delete = next(i for i, e in enumerate(events) if e[0] == "delete")
+    assert all(e[0] != "save" for e in events[first_delete:]), "a save came after a delete"
+    assert ("delete", "LIVEBOARD", "b2") in events
+
+
+def test_an_object_that_cannot_be_saved_means_nothing_is_deleted():
+    import pytest
+    from services.target_cascade import delete_after_snapshot
+    deleted = []
+    rows = [{"id": "a1", "name": "Readable"}, {"id": "b2", "name": "Unreadable"}]
+    with pytest.raises(RuntimeError, match="Unreadable"):
+        delete_after_snapshot(rows, {"a1": "tml"}.get, lambda n, t: n,
+                              lambda k, i: deleted.append(i) or (True, 204, ""))
+    assert deleted == []
+
+
+def test_a_delete_that_did_not_happen_is_reported_with_its_reason():
+    from services.target_cascade import delete_after_snapshot
+    seen = []
+
+    def _delete(kind, i):
+        if i == "b2":
+            return False, 204, "still there after delete (no rights on it?)"
+        if i == "c3":
+            raise ConnectionError("timed out")
+        return True, 204, ""
+
+    rows = [{"id": "a1", "name": "A"}, {"id": "b2", "name": "B"}, {"id": "c3", "name": "C"}]
+    res, _ = delete_after_snapshot(rows, lambda i: "tml", lambda n, t: n, _delete,
+                                   on_result=lambda r, ok, s: seen.append((r["id"], ok)))
+    assert res["a1"] == "deleted"
+    assert res["b2"].startswith("still there")
+    assert "timed out" in res["c3"]
+    assert seen == [("a1", True), ("b2", False), ("c3", False)]

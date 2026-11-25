@@ -38,7 +38,8 @@ from services.import_diagnostics import (
     all_or_none_outcome, NOT_IMPORTED,
 )
 from services.target_cascade import (
-    plan_tree, subtree_actions, tree_lines, dry_run_plan, snapshot_plan, apply_order,
+    plan_tree, subtree_actions, tree_lines, dry_run_plan, snapshot_plan, delete_after_snapshot,
+    apply_order,
     planned_names, missing_capabilities, stale_after_apply,
 )
 from services.table_matcher import column_signature
@@ -498,7 +499,7 @@ def _log_discovery_pass(passes, errs, found, drop_set, viz_set, man, removed):
     return rec
 
 
-def _log_target_delete(host, team, rows, results):
+def _log_target_delete(host, team, rows, results, snapshot=None):
     """Append an audit record of every DESTRUCTIVE CHANGE ON THE TARGET to
     logs/target_deletes.jsonl — a whole object deleted, a column stripped out of a model, or
     tiles removed from a liveboard.
@@ -509,7 +510,7 @@ def _log_target_delete(host, team, rows, results):
     import datetime
     rec = {
         "ts":   datetime.datetime.now().isoformat(timespec="seconds"),
-        "host": host, "team": team,
+        "host": host, "team": team, "snapshot": snapshot,
         "deleted": [{"id": r.get("id"), "name": r.get("name"), "type": r.get("type"),
                      "action": r.get("action", "delete"),
                      "author": r.get("author"), "columns": r.get("columns"),
@@ -5477,6 +5478,7 @@ elif step == 4:
                                             (_h.get("name") or "").strip().lower() in _promo_names)
                                     st.session_state._tgt_dep_rows = _hits
                                     st.session_state._tgt_dep_scanned = len(_uniq)
+                                    st.session_state.pop("_tgt_del_last", None)
                                     _ds.update(label=f"{len(_hits)} of {len(_uniq)} dependent(s) "
                                                      f"use a dropped column.",
                                                state="complete", expanded=False)
@@ -5488,6 +5490,17 @@ elif step == 4:
                         st.caption("Only objects **this account can see**. GSK has no RBAC/OMS, so "
                                    "an answer owned by someone else may exist and not appear here. "
                                    "A clean result is not proof that nothing depends on the column.")
+                    _last_del = st.session_state.get("_tgt_del_last")
+                    if _last_del:
+                        (st.success if _last_del["ok"] == _last_del["n"] else st.warning)(
+                            f"Deleted **{_last_del['ok']} of {_last_del['n']}** on the target. "
+                            f"A copy of each was saved first, in `{_last_del['snap']}`: import a "
+                            "file back to restore that object."
+                            + ("" if _last_del["ok"] == _last_del["n"] else
+                               "  The rest were NOT removed. The API accepts the request either "
+                               "way, so the account lacks rights on them and they have to go "
+                               "through their owner or an admin. They are still listed below and "
+                               "will still block the import."))
                     if _dep_rows is not None:
                         if not _dep_rows:
                             st.success(f"No visible dependent uses these columns "
@@ -5555,51 +5568,74 @@ elif step == 4:
                                        if r.get("id") in _dsel and not r.get("in_promotion")]
                             if _picked:
                                 st.error(f"**{len(_picked)} object(s) will be PERMANENTLY DELETED "
-                                         f"on `{_cluster_host('target')}`.** This cannot be "
-                                         "undone, and it removes someone else's work. Type "
-                                         "**DELETE** to confirm.")
+                                         f"on `{_cluster_host('target')}`.** It removes "
+                                         "someone else's work and ThoughtSpot has no undo. A copy "
+                                         "of each is saved first, so it can be imported back. "
+                                         "Type **DELETE** to confirm.")
                                 _typed = st.text_input("Confirm deletion", key="tgt_del_confirm",
                                                        label_visibility="collapsed",
                                                        placeholder="type DELETE")
                                 if st.button(f"Delete {len(_picked)} object(s) on the target",
                                              key="do_tgt_del", type="secondary",
                                              disabled=_typed.strip().upper() != "DELETE"):
-                                    _res = {}
+                                    import datetime as _dt
+                                    _gsnap = (Path(__file__).resolve().parent / "logs"
+                                              / "snapshots"
+                                              / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+
+                                    def _gwrite(_n, _t):
+                                        _gsnap.mkdir(parents=True, exist_ok=True)
+                                        (_gsnap / _n).write_text(_t)
+                                        return str(_gsnap / _n)
+
+                                    def _gtml(_i):
+                                        try:
+                                            _x = target_client().export_tml([_i])
+                                            _it = _x if isinstance(_x, list) else _x.get("object", [])
+                                            return _it[0].get("edoc") if _it else None
+                                        except Exception:
+                                            return None
+
+                                    _res, _ok = {}, 0
                                     with st.status("Deleting on the target…", expanded=True) as _dl:
-                                        for _r in _picked:
-                                            # VERIFY, never trust the status. ps-internal
-                                            # 2026-09-22: deleting an object you lack rights to
-                                            # returns 204 and changes nothing. Reporting that as
-                                            # success would tell the operator a blocking dependent
-                                            # was cleared and send them into an import that fails
-                                            # for the very reason they thought they had fixed.
-                                            try:
-                                                _okd, _stt, _detail = \
-                                                    target_client().delete_metadata_verified(
-                                                        _r.get("type") or "ANSWER", _r["id"])
-                                            except Exception as _e:
-                                                _okd, _detail = False, str(_e)[:120]
-                                            _res[_r["id"]] = "deleted" if _okd else _detail
-                                            _dl.write(("✓ " if _okd else "✗ ")
-                                                      + f"{_r.get('name')}: {_res[_r['id']]}")
-                                        _log_target_delete(_cluster_host("target"), team_name,
-                                                           _picked, _res)
-                                        _ok = sum(1 for v in _res.values() if v == "deleted")
-                                        _dl.update(label=f"Deleted {_ok} of {len(_picked)} "
-                                                         f"(logged to logs/target_deletes.jsonl)",
-                                                   state="complete" if _ok == len(_picked) else "error")
-                                    if _ok < len(_picked):
-                                        st.warning("Some objects were NOT removed. The API accepts "
-                                                   "the request either way, so this means the "
-                                                   "account lacks rights on them — they have to go "
-                                                   "through their owner or an admin. They are still "
-                                                   "listed below and will still block the import.")
-                                    st.session_state._tgt_dep_rows = [
-                                        r for r in _dep_rows
-                                        if _res.get(r.get("id")) != "deleted"]
-                                    _dsel.clear()
-                                    st.session_state.pop("tgt_del_confirm", None)
-                                    st.rerun()
+                                        # Every object is saved before the first one is deleted,
+                                        # and one that can't be saved stops the lot. Each delete
+                                        # is VERIFIED: ps-internal 2026-09-22, deleting an object
+                                        # you lack rights to returns 204 and changes nothing.
+                                        _dl.write("Saving each object's current TML…")
+                                        try:
+                                            _res, _gpaths = delete_after_snapshot(
+                                                _picked, _gtml, _gwrite,
+                                                target_client().delete_metadata_verified,
+                                                on_result=lambda _r, _okd, _s: _dl.write(
+                                                    ("✓ " if _okd else "✗ ")
+                                                    + f"{_r.get('name')}: {_s}"))
+                                        except Exception as _e:
+                                            _dl.update(label=f"Stopped before deleting anything: "
+                                                             f"{_e}", state="error")
+                                            _gpaths = None
+                                        if _gpaths is not None:
+                                            _dl.write(f"Saved {len(_gpaths)} file(s) to "
+                                                      f"`{_gsnap}`. Import one back to restore it.")
+                                            _log_target_delete(_cluster_host("target"), team_name,
+                                                               _picked, _res, snapshot=str(_gsnap))
+                                            _ok = sum(1 for v in _res.values() if v == "deleted")
+                                            _dl.update(label=f"Deleted {_ok} of {len(_picked)} "
+                                                             f"(copies in {_gsnap.name}, logged to "
+                                                             f"logs/target_deletes.jsonl)",
+                                                       state="complete" if _ok == len(_picked)
+                                                       else "error")
+                                    if _gpaths is not None:
+                                        # Kept for the next run: the rerun below clears this
+                                        # status box, and where the copies went must stay visible.
+                                        st.session_state._tgt_del_last = {
+                                            "ok": _ok, "n": len(_picked), "snap": str(_gsnap)}
+                                        st.session_state._tgt_dep_rows = [
+                                            r for r in _dep_rows
+                                            if _res.get(r.get("id")) != "deleted"]
+                                        _dsel.clear()
+                                        st.session_state.pop("tgt_del_confirm", None)
+                                        st.rerun()
                     st.divider()
 
                 if st.button("Merge & Import to Target", type="primary",

@@ -501,3 +501,24 @@ def snapshot_plan(actions, fetch_tml, write_file):
                        for ch in str(a.get("name") or a["id"]))[:80]
         written.append(write_file(f"{a['id']}__{safe}.tml", edoc))
     return written
+
+
+def delete_after_snapshot(rows, fetch_tml, write_file, delete, on_result=None):
+    """Delete whole objects on the target, but only after every one of them is saved.
+
+    The snapshot is taken for ALL rows before the FIRST delete, so a snapshot that fails (raised
+    by snapshot_plan) leaves the target untouched. `delete(type, id)` returns (ok, status,
+    detail) and is expected to verify, since metadata/delete answers 204 whether or not anything
+    went. Returns ({id: "deleted" or the reason it was not}, [snapshot paths]).
+    """
+    paths = snapshot_plan(rows, fetch_tml, write_file)
+    results = {}
+    for r in rows:
+        try:
+            ok, _status, detail = delete(r.get("type") or "ANSWER", r["id"])
+        except Exception as e:
+            ok, detail = False, str(e)[:120]
+        results[r["id"]] = "deleted" if ok else detail
+        if on_result:
+            on_result(r, ok, results[r["id"]])
+    return results, paths
