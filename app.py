@@ -4251,10 +4251,11 @@ elif step == 3:
                             # disagreement. The 14544 names the column but not its table
                             # (ThoughtSpot returns the failed table file as "unknown"), so pair it
                             # with the promoted table this validation flagged it on.
-                            _qual |= {f"{_t}::{_c}" for _c in _col_deps
-                                      for _t, _cs in _flagged_by_tbl.items()
-                                      if _c and _t and any((_x or "").strip().lower()
-                                                          == _c.strip().lower() for _x in _cs)}
+                            for _t, _cs in _flagged_by_tbl.items():
+                                _flag_l = {(_fc or "").strip().lower() for _fc in _cs}
+                                for _c in _col_deps:
+                                    if _t and _c and _c.strip().lower() in _flag_l:
+                                        _qual.add(f"{_t}::{_c}")
                             _roots, _nodes, _cblk, _disp = plan_tree(
                                 _cands, _blk_scan_names, _c_tml, _c_deps,
                                 skip_names=_promo_names_b, qualified=_qual)
