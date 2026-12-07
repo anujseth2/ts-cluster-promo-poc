@@ -76,10 +76,10 @@ built separately on `fix/d7-drop-whole` (prunes are session-only), and 2.3 follo
 
 ## 7. Live check on ps-internal
 
-- [ ] 7.1 Mint source and target tokens with `~/.claude/tools/mint_token.py` (source org 1417628299, target org 790309399). Build the join-key scenario with `~/Downloads/ts-promo-e2e-scenarios/jk_scenario.py --build`. Add a warehouse-missing column to the promoted table so a drop is needed. Verify: "Validate against target" in the real UI lists a 14544 naming the model's joins, with a join-key root under "What the target holds", and the missing column.
-- [ ] 7.2 In the real UI, tick the join-key root and the missing-column drop, type DELETE, then tick another root and check that DELETE emptied. Type it again, tick the join-key acknowledgement, and click once. Verify: one new `logs/snapshots/<ts>/` folder holds every planned object; `logs/target_deletes.jsonl` has one record whose `snapshot` names that folder; `logs/validate_runs.jsonl` gained exactly one record from the click; the report on the page says what was applied.
-- [ ] 7.3 Run "Validate against target", then do the real import on Git Operations. Verify: the dry run is clean, the import succeeds, and Import Results shows the model updated in place with the join and dropped column gone on the target.
-- [ ] 7.4 Re-run the same promotion from step 1 for the same team. Verify: the remembered drop is applied and listed, the prune is decided afresh, no clean-up is offered or applied without a new DELETE, the dry run is clean, and the import reports every object updated in place with no duplicates.
+- [x] 7.1 Mint source and target tokens with `~/.claude/tools/mint_token.py` (source org 1417628299, target org 790309399). Build the join-key scenario with `~/Downloads/ts-promo-e2e-scenarios/jk_scenario.py --build`. Add a warehouse-missing column to the promoted table so a drop is needed. Verify: "Validate against target" in the real UI lists a 14544 naming the model's joins, with a join-key root under "What the target holds", and the missing column.
+- [x] 7.2 In the real UI, tick the join-key root and the missing-column drop, type DELETE, then tick another root and check that DELETE emptied. Type it again, tick the join-key acknowledgement, and click once. Verify: one new `logs/snapshots/<ts>/` folder holds every planned object; `logs/target_deletes.jsonl` has one record whose `snapshot` names that folder; `logs/validate_runs.jsonl` gained exactly one record from the click; the report on the page says what was applied.
+- [x] 7.3 Run "Validate against target", then do the real import on Git Operations. Verify: the dry run is clean, the import succeeds, and Import Results shows the model updated in place with the join and dropped column gone on the target.
+- [x] 7.4 Re-run the same promotion from step 1 for the same team. Verify: the remembered drop is applied and listed, the prune is decided afresh, no clean-up is offered or applied without a new DELETE, the dry run is clean, and the import reports every object updated in place with no duplicates.
 - [ ] 7.5 Tear down with `jk_scenario.py --teardown`, and record elapsed time and tokens for the trial. Verify: `jk_scenario.py --status` shows nothing left on either org.
 
 ## Notes from the build
@@ -90,6 +90,18 @@ built separately on `fix/d7-drop-whole` (prunes are session-only), and 2.3 follo
 - 5.1: `settle(..., keep_ticks=True)` for the panel's own Apply, which changes only the target and
   so leaves the page's bundle ticks alone, as it always has.
 - 6.1: 2320 passed, 53 skipped (the 2295 after groups 1 and 2, plus 25 new).
+- 7 (2026-12-08, PromoAD dev->test on ps-internal, scenario `d6_scenario.py`: promoted
+  `jk_sales_d6` + "JK D6 Model"; on test, "JK D6 Target Model" joining it to `jk_customers` on
+  `customerID`, "JK D6 Region Answer" on that model and "JK D6 Table Answer" on the table; the
+  test warehouse lacks `customerID`). The first dry run showed the target model as a
+  "disagreement": the walk read only model columns, and the 14544 names the column but returns the
+  table file as "unknown". Fixed (15c81a0, 9982928): the walk also plans joins on a
+  table-qualified column, reads the fact from the model's cardinality, and pairs the blocked
+  column with the table the same validation found it missing on. Then one click applied 3 of 3
+  (snapshot `logs/snapshots/20261208-012417`), dropped the column, and validated once; DELETE
+  emptied when a second root was ticked; PR anujseth2/ts-cluster-promo#61 imported 1 created +
+  1 updated in place; a fresh-session re-run applied the remembered drop, offered no clean-up,
+  validated clean and re-imported 2 updated in place, 0 duplicates. 2325 passed, 53 skipped.
 
 ## Workflow follow-up
 
