@@ -139,14 +139,27 @@ class TSClient:
             "obj_id":   item.get("metadata_obj_id") or "",
         }
 
-    def search_by_tags(self, tags: List[str], types: Optional[List[str]] = None) -> List[Dict]:
+    def find_group(self, name: str) -> Optional[Dict]:
+        """The group with exactly this name, with its direct `users` and `sub_groups`, or None.
+        groups/search answers an unknown name with an empty list, not an error."""
+        rows = self._post("/api/rest/2.0/groups/search", {"group_identifier": name})
+        return rows[0] if rows else None
+
+    def search_by_tags(self, tags: List[str], types: Optional[List[str]] = None,
+                       authors: Optional[List[str]] = None) -> List[Dict]:
         """
         Return leaf objects (liveboards + answers by default). If `tags` is non-empty,
         only objects carrying those tags are returned; if `tags` is empty, ALL leaves the
         caller can access are returned (so assets that can't be tagged can still be
         selected). Dependencies are resolved separately.
+
+        `authors` (usernames) narrows to objects those users created, AND-ed with the tags.
+        None means no author filter. An EMPTY list returns nothing: it means "a group with
+        no members", and must never widen into the unfiltered search.
         """
         types = types or LEAF_TYPES
+        if authors is not None and not authors:
+            return []
         results = []
         for obj_type in types:
             offset = 0
@@ -158,6 +171,8 @@ class TSClient:
                 }
                 if tags:
                     payload["tag_identifiers"] = tags
+                if authors:
+                    payload["created_by_user_identifiers"] = list(authors)
                 data  = self._post("/api/rest/2.0/metadata/search", payload)
                 items = data if isinstance(data, list) else data.get("metadata", [])
                 results.extend(self._row(it, obj_type) for it in items)

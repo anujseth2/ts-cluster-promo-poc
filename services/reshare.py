@@ -1,0 +1,195 @@
+"""Share promoted content on the target the way it is shared on the source.
+
+Importing TML makes the importing account the owner of what it creates and carries no sharing
+(verified on ps-internal 2026-12-03), so a promoted object lands visible only to the promotion
+account. GSK's requirement (Nov 2026): the target copy gets the same shares as the source, same
+groups and users at the same level, and the object's author gets edit (MODIFY) on it.
+
+The rules:
+  * Only ever adds. A grant the target already holds at or above the level is left alone, and
+    nothing is removed or lowered, so running it again changes nothing.
+  * Groups and users are matched by name. One that doesn't exist on the target is flagged and
+    not shared, never guessed.
+  * The author's edit is skipped when the author is the account doing the import (it owns the
+    object there already) or ThoughtSpot's own `system`.
+
+Calls: security/metadata/fetch-permissions (DEFINED) on both clusters, groups/search and
+users/search on the target, and security/metadata/share (needs `message`, even with
+notify_on_share off).
+"""
+LEVEL = {"NO_ACCESS": 0, "READ_ONLY": 1, "MODIFY": 2}
+WORD = {"READ_ONLY": "view", "MODIFY": "edit"}
+KIND = {"USER_GROUP": "group", "USER": "user"}
+
+ADD, ALREADY, MISSING, OWNER, NOT_LANDED, NO_SOURCE = (
+    "add", "already there", "not on the target", "owner already", "object not on the target",
+    "object not found on the source")
+
+
+def source_grants(detail, author_edit=True):
+    """[{type, name, level, why}] for one source object, from its DEFINED permission detail:
+    every group and user share at its level, plus the author at MODIFY. A principal named twice
+    keeps its higher level."""
+    out = {}
+
+    def _put(ptype, name, level, why):
+        if not name or level not in ("READ_ONLY", "MODIFY"):
+            return
+        key = (ptype, name.lower())
+        have = out.get(key)
+        if not have or LEVEL[level] > LEVEL[have["level"]]:
+            out[key] = {"type": ptype, "name": name, "level": level, "why": why}
+
+    for block in (detail or {}).get("principal_permission_info") or []:
+        ptype = block.get("principal_type")
+        if ptype not in KIND:
+            continue
+        for p in block.get("principal_permissions") or []:
+            _put(ptype, p.get("principal_name"), p.get("permission"), "shared on the source")
+    if author_edit:
+        author = ((detail or {}).get("metadata_author") or {}).get("name")
+        _put("USER", author, "MODIFY", "author")
+    return list(out.values())
+
+
+def target_level(detail, ptype, name):
+    """The level defined on the target object for this principal (NO_ACCESS when none)."""
+    for block in (detail or {}).get("principal_permission_info") or []:
+        if block.get("principal_type") != ptype:
+            continue
+        for p in block.get("principal_permissions") or []:
+            if (p.get("principal_name") or "").lower() == (name or "").lower():
+                return p.get("permission") or "NO_ACCESS"
+    return "NO_ACCESS"
+
+
+def plan(objects, src_details, tgt_details, exists, importer, author_edit=True):
+    """One row per (object, principal).
+
+    objects: [{name, kind, meta_type, source_id, target_id}], source_id / target_id None when
+             the object can't be found on that cluster (reported, never skipped).
+    src_details / tgt_details: {id: DEFINED permission detail}.
+    exists(ptype, name) -> bool, for the target cluster.
+    importer: the username doing the import (it owns what it created).
+    """
+    rows = []
+    me = (importer or "").lower()
+    for o in objects:
+        gap = (NO_SOURCE if not o.get("source_id")
+               else NOT_LANDED if not o.get("target_id") else None)
+        if gap:
+            rows.append({**_obj(o), "principal": "", "ptype": "", "level": "", "why": "",
+                         "status": gap})
+            continue
+        grants = source_grants(src_details.get(o["source_id"]), author_edit)
+        for g in grants:
+            status = ADD
+            if g["why"] == "author" and g["name"].lower() in (me, "system"):
+                status = OWNER
+            elif not exists(g["type"], g["name"]):
+                status = MISSING
+            elif LEVEL[target_level(tgt_details.get(o["target_id"]), g["type"], g["name"])] \
+                    >= LEVEL[g["level"]]:
+                status = ALREADY
+            rows.append({**_obj(o), "principal": g["name"], "ptype": g["type"],
+                         "level": g["level"], "why": g["why"], "status": status})
+    return rows
+
+
+def _obj(o):
+    return {"object": o["name"], "kind": o["kind"], "meta_type": o["meta_type"],
+            "target_id": o.get("target_id")}
+
+
+def batches(rows):
+    """{(meta_type, ptype, principal, level): [target ids]} for the rows still to add, so each
+    share call carries one principal at one level for many objects of one type."""
+    out = {}
+    for r in rows:
+        if r["status"] == ADD:
+            out.setdefault((r["meta_type"], r["ptype"], r["principal"], r["level"]),
+                           []).append(r["target_id"])
+    return out
+
+
+def summary(rows):
+    n = {}
+    for r in rows:
+        n[r["status"]] = n.get(r["status"], 0) + 1
+    return n
+
+
+# ── calls ───────────────────────────────────────────────────────────────────────────────────
+
+def read_permissions(client, items, batch=50):
+    """{id: DEFINED permission detail} for [(id, meta_type)]."""
+    out = {}
+    by_type = {}
+    for oid, mtype in items:
+        by_type.setdefault(mtype, []).append(oid)
+    for mtype, ids in by_type.items():
+        for i in range(0, len(ids), batch):
+            d = client._post("/api/rest/2.0/security/metadata/fetch-permissions", {
+                "metadata": [{"identifier": x, "type": mtype} for x in ids[i:i + batch]],
+                "permission_type": "DEFINED"}) or {}
+            for m in d.get("metadata_permission_details") or []:
+                out[m.get("metadata_id")] = m
+    return out
+
+
+def principal_checker(client):
+    """exists(ptype, name) for the target, one lookup per principal."""
+    seen = {}
+
+    def exists(ptype, name):
+        key = (ptype, (name or "").lower())
+        if key not in seen:
+            if ptype == "USER_GROUP":
+                rows = client._post("/api/rest/2.0/groups/search", {"group_identifier": name})
+            else:
+                rows = client._post("/api/rest/2.0/users/search", {"user_identifier": name})
+            seen[key] = bool(rows)
+        return seen[key]
+    return exists
+
+
+def apply(client, rows, message="Shared to match the source cluster after a promotion"):
+    """Send the shares, then read every touched object back and mark each row "added" only when
+    the target now holds the grant. Returns the rows (updated in place)."""
+    errors = {}
+    for (mtype, ptype, name, level), ids in batches(rows).items():
+        r = client._session.post(f"{client.host}/api/rest/2.0/security/metadata/share", json={
+            "metadata_type": mtype, "metadata_identifiers": ids,
+            "permissions": [{"principal": {"identifier": name, "type": ptype},
+                             "share_mode": level}],
+            "notify_on_share": False, "message": message}, timeout=120)
+        if r.status_code != 204:
+            for i in ids:
+                errors[(i, ptype, name.lower())] = f"HTTP {r.status_code}: {r.text[:200]}"
+    todo = [r for r in rows if r["status"] == ADD]
+    after = read_permissions(client, sorted({(r["target_id"], r["meta_type"]) for r in todo}))
+    for r in todo:
+        err = errors.get((r["target_id"], r["ptype"], r["principal"].lower()))
+        now = target_level(after.get(r["target_id"]), r["ptype"], r["principal"])
+        if LEVEL[now] >= LEVEL[r["level"]]:
+            r["status"] = "added"
+        else:
+            r["status"] = "failed: " + (err or f"target still shows {now} after the share")
+    return rows
+
+
+def find_by_obj_id(client, obj_id, meta_type):
+    """The GUID of the object with this obj_id on a cluster, or None."""
+    if not obj_id:
+        return None
+    rows = client._post("/api/rest/2.0/metadata/search", {
+        "metadata": [{"type": meta_type, "obj_identifier": obj_id}], "record_size": 5})
+    rows = rows if isinstance(rows, list) else (rows or {}).get("metadata", [])
+    return rows[0].get("metadata_id") if rows else None
+
+
+def session_user(client):
+    """The username this client is signed in as."""
+    r = client._session.get(f"{client.host}/api/rest/2.0/auth/session/user", timeout=30)
+    r.raise_for_status()
+    return (r.json() or {}).get("name") or ""

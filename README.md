@@ -11,10 +11,24 @@ The engine is the same (export → transform → Git PR → import). What is dif
 here: **two hosts with independent credentials**, and the clusters point at
 **different warehouses**, so the data layer is remapped per cluster.
 
-## What scopes a promotion: tags + dependency walk
+## What scopes a promotion: tags or an AD group, then the dependency walk
 
-Teams all live in one Org and are distinguished by **tags** (`config/teams.json`
-maps a team → its tag(s)). Shared objects simply carry **multiple** team tags.
+Teams all live in one Org. `config/teams.json` (or `config/teams.local.json`) says
+what each team's content is, in one of three ways:
+
+```json
+"Commercial SBU": {"tags": ["team:commercial-sbu"]},
+"Respiratory":    {"ad_group": "GSK-TS-Respiratory-Authors"},
+"Respiratory BI": {"ad_group": "GSK-TS-Respiratory-Authors", "tags": ["certified"]}
+```
+
+- **tags**: content carrying one of the team's tags. Shared objects carry more than one.
+- **ad_group**: content created by a member of that group, looked up on the source
+  cluster of the direction being promoted. Direct members count; members of a group
+  nested inside it don't, and step 1 says so when there are any. A group that doesn't
+  exist, or has no members, lists nothing and shows the reason. It never falls back to
+  listing everything.
+- **both**: created by a member *and* carrying one of the tags.
 
 You only tag the **leaves** (liveboards + answers). The tool walks the dependency
 chain down to the models and tables they sit on, so the whole stack ships:
@@ -52,7 +66,13 @@ to **drop the missing columns + their dependent vizs** before import.
 3. **Review** — preview the data-layer remap (connection / db / schema).
 4. **Git Operations** — commit to a branch, open a PR, validate models against the
    target, optionally drop columns missing on the target, then merge.
-5. **Import Results** — import the merged TML into the target cluster.
+5. **Import Results** — import the merged TML into the target cluster, then
+   **share it on the target the way it is shared on the source**. An import makes the
+   promotion account the owner and carries no sharing, so the panel lists, per object,
+   each group and user share on the source plus edit for the object's author, and what
+   the target already has. It only adds (nothing is removed or lowered). A group or user
+   that doesn't exist on the target is listed and not shared. Every share is read back
+   before it is reported as added, and each run is logged to `logs/target_shares.jsonl`.
 
 ## Setup
 

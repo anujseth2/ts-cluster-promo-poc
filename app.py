@@ -44,6 +44,8 @@ from services.target_cascade import (
 )
 from services.table_matcher import column_signature
 from services.version_info import version_info, version_label
+from services.team_scope import scope_of, describe as describe_scope, resolve_authors, ScopeError
+from services import reshare
 from services.clusters import (
     clusters_from_env, is_legacy, forbidden_pairs, allowed_directions, direction_label,
     for_direction, save_for_direction, choices_key,
@@ -1019,8 +1021,9 @@ with st.sidebar:
         st.session_state.pop("team_select", None)
     team_name = st.selectbox("Select team", list(teams.keys()), key="team_select")
     team_cfg  = _tcfg()
-    team_tags = team_cfg.get("tags", [])
-    st.caption("Scope tag(s): " + (", ".join(f"`{t}`" for t in team_tags) or "_none set_"))
+    team_scope = scope_of(team_cfg)
+    team_tags = team_scope["tags"]
+    st.caption("Content: " + (describe_scope(team_scope) or "_no tag or AD group set_"))
 
     st.divider()
     st.subheader("Connections")
@@ -1428,7 +1431,10 @@ def _prepare_bundle():
 if step == 0:
     st.subheader(f"Source-cluster assets — team: {team_name}")
 
-    if team_tags:
+    if team_scope["ad_group"]:
+        st.caption("Fetching content " + describe_scope(team_scope) + ", on the source.")
+        fetch_label = "Fetch the group's content"
+    elif team_tags:
         st.caption("Fetching content tagged: " + ", ".join(f"`{t}`" for t in team_tags))
         fetch_label = "Fetch tagged content"
     else:
@@ -1438,13 +1444,42 @@ if step == 0:
         fetch_label = "Fetch assets"
 
     if st.button(fetch_label, type="primary"):
+        _had_conns = bool(st.session_state.get("_export_conn_names")
+                          or st.session_state.get("_selected_conn_names"))
         with st.spinner("Searching the source cluster…"):
-            st.session_state.assets = source_client().search_by_tags(
-                team_tags, types=["LIVEBOARD", "ANSWER", "LOGICAL_TABLE"])
+            st.session_state.pop("_scope_note", None)
+            try:
+                _authors, _nested = resolve_authors(team_scope, source_client().find_group,
+                                                    _cluster_host("source"))
+            except ScopeError as _e:
+                st.session_state.assets = []
+                st.session_state._scope_note = ("error", str(_e))
+                _authors, _nested = [], []
+            else:
+                if _authors is not None:
+                    st.session_state._scope_note = (
+                        "warning" if _nested else "info",
+                        f"`{team_scope['ad_group']}` has {len(_authors)} member(s): "
+                        + ", ".join(_authors[:12]) + (" …" if len(_authors) > 12 else "") + "."
+                        + (f" It also has nested group(s) ({', '.join(_nested)}); their members "
+                           "are not counted, so content they created is not listed." if _nested
+                           else ""))
+                st.session_state.assets = source_client().search_by_tags(
+                    team_tags, types=["LIVEBOARD", "ANSWER", "LOGICAL_TABLE"], authors=_authors)
             for key in ("picks", "selected_ids", "selected_asset_ids", "dep_info",
                         "_resolved_key", "excluded",
                         "_promo_id2name", "_promo_present", "obj_id_status",
                         "table_alignment", "transformed_items", "import_results", "recon_report",
+                        "_rs_rows",
+                        # A fresh fetch is a new promotion. Without these, Git Operations kept
+                        # showing the previous run's "Import complete." and no import button.
+                        "import_phase", "import_core_results", "import_leaf_files",
+                        "import_leaf_errors", "import_core_failed", "merge_failed",
+                        # The sidebar's connection rows come from these. Left behind, a fetch
+                        # that finds nothing (e.g. an AD group that doesn't exist) still showed
+                        # the previous run's source connection.
+                        "_export_conn_names", "_selected_conn_names", "_selected_conn_err",
+                        "_sel_tables", "_sel_target_err",
                         "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
                         "_landed_col_map", "dropped_cascade_names",
                         "dropped_vizs_count", "prune_summary",
@@ -1463,7 +1498,12 @@ if step == 0:
                         "_tc_case_to", "skip_columns", "prune_tables"):
                 st.session_state.pop(key, None)
             _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
+        if _had_conns:
+            st.rerun()   # the sidebar drew with the previous content's connections
 
+    _note = st.session_state.get("_scope_note")
+    if _note:
+        getattr(st, _note[0])(_note[1])
     assets = st.session_state.get("assets", [])
     unsafe = []   # local: models/tables excluded but absent on target (blocks Next)
 
@@ -5341,6 +5381,7 @@ elif step == 4:
                     if dropped_v:
                         st.session_state.dropped_vizs_count = st.session_state.get("dropped_vizs_count", 0) + dropped_v
                     st.session_state.pop("recon_report", None)   # re-verify against target for this run
+                    st.session_state.pop("_rs_rows", None)
                     st.session_state.import_phase = "complete"
                     st.rerun()
 
@@ -5788,6 +5829,7 @@ elif step == 4:
                             _, leaf_results = all_or_none_outcome(leaf_results)
                         st.session_state.import_results = core_results + leaf_results
                         st.session_state.pop("recon_report", None)   # re-verify against target for this run
+                        st.session_state.pop("_rs_rows", None)
                         st.session_state.import_phase = "complete"
                         st.rerun()
 
@@ -6281,6 +6323,101 @@ elif step == 5:
                 "status": "Status", "error": "Error"})
             st.dataframe(_sno(_fail), use_container_width=True, hide_index=True)
             _show_errors_verbatim(failed.to_dict("records"), "importfail")
+
+        # ── Sharing on the target ─────────────────────────────────────────────────────────
+        # An import makes the promotion account the owner and carries no sharing (verified
+        # 2026-12-03), so without this the promoted copy is visible to nobody else. GSK asked
+        # for the source's shares to follow the content, and for its author to keep edit.
+        st.divider()
+        st.markdown("#### Sharing on the target")
+        st.caption("Importing makes the promotion account the owner and copies no sharing. This "
+                   "gives each promoted object the same group and user shares it has on the "
+                   "source, and its author edit access. It only adds: nothing is removed or "
+                   "lowered, and a group or user that doesn't exist on the target is listed here, "
+                   "not shared.")
+        if success.empty:
+            st.info("Nothing landed, so there is nothing to share.")
+        else:
+            _MT = {"Table": "LOGICAL_TABLE", "Model": "LOGICAL_TABLE",
+                   "Liveboard": "LIVEBOARD", "Answer": "ANSWER"}
+            _src_by_name = {(_it.get("info") or {}).get("name"): (_it.get("info") or {}).get("id")
+                            for _it in st.session_state.get("transformed_items", [])}
+
+            def _rs_check():
+                _sc, _tc = source_client(), target_client()
+                _objs = []
+                for _r in success.to_dict("records"):
+                    _mt = _MT.get(_r.get("type"), "LOGICAL_TABLE")
+                    _sid = (reshare.find_by_obj_id(_sc, _r.get("obj_id"), _mt)
+                            or _src_by_name.get(_r.get("name")))
+                    _tid = (_r.get("new_id")
+                            or reshare.find_by_obj_id(_tc, _r.get("obj_id"), _mt))
+                    _objs.append({"name": _r["name"], "kind": _r.get("type") or "",
+                                  "meta_type": _mt, "source_id": _sid or None,
+                                  "target_id": _tid or None})
+                _sd = reshare.read_permissions(_sc, [(o["source_id"], o["meta_type"])
+                                                    for o in _objs if o["source_id"]])
+                _td = reshare.read_permissions(_tc, [(o["target_id"], o["meta_type"])
+                                                    for o in _objs if o["target_id"]])
+                return reshare.plan(_objs, _sd, _td, reshare.principal_checker(_tc),
+                                    reshare.session_user(_tc))
+
+            _rcol1, _rcol2 = st.columns([1, 4])
+            with _rcol1:
+                _again = st.button("Check again", key="rs_check")
+            if _again or "_rs_rows" not in st.session_state:
+                try:
+                    with st.spinner("Reading sharing on both clusters…"):
+                        st.session_state._rs_rows = _rs_check()
+                except Exception as _e:
+                    st.session_state._rs_rows = None
+                    st.session_state._rs_err = str(_e)[:300]
+                else:
+                    st.session_state.pop("_rs_err", None)
+            _rs_rows = st.session_state.get("_rs_rows")
+            if _rs_rows is None:
+                st.error("Couldn't read sharing: " + st.session_state.get("_rs_err", "unknown error")
+                         + ". Nothing was shared.")
+            elif not _rs_rows:
+                st.info("The promoted objects have no shares and no author to carry over.")
+            else:
+                import pandas as pd
+                _n = reshare.summary(_rs_rows)
+                _bits = [f"**{v}** {k}" for k, v in _n.items()]
+                with _rcol2:
+                    st.markdown(" · ".join(_bits))
+                # Status sits next to what it is about, so it stays in view in a narrow window.
+                st.dataframe(_sno(pd.DataFrame([{
+                    "Object": r["object"], "Share with": r["principal"] or "—",
+                    "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
+                    "Group or user": reshare.KIND.get(r["ptype"], ""),
+                    "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
+                    use_container_width=True, hide_index=True)
+                if _n.get(reshare.MISSING):
+                    st.warning("Some groups or users don't exist on the target, so they were not "
+                               "shared. If a group has a different name there, share it by hand "
+                               "or create it, then check again.")
+                _todo = _n.get(reshare.ADD, 0)
+                if _todo and st.button(f"Add {_todo} share(s) on the target", type="primary",
+                                       key="rs_apply"):
+                    with st.spinner("Sharing on the target…"):
+                        reshare.apply(target_client(), _rs_rows)
+                    try:
+                        import datetime as _dt
+                        (Path(__file__).parent / "logs").mkdir(exist_ok=True)
+                        with open(Path(__file__).parent / "logs" / "target_shares.jsonl", "a") as _fh:
+                            _fh.write(json.dumps({
+                                "ts": _dt.datetime.now().isoformat(timespec="seconds"),
+                                "host": _cluster_host("target"), "team": team_name,
+                                "direction": _direction(),
+                                "rows": [{k: r[k] for k in ("object", "kind", "target_id",
+                                                             "principal", "ptype", "level",
+                                                             "why", "status")}
+                                         for r in _rs_rows]}) + "\n")
+                    except Exception:
+                        pass
+                    st.session_state._rs_rows = _rs_rows
+                    st.rerun()
 
     _nav(5)
 
