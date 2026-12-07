@@ -19,7 +19,7 @@ import pathlib
 
 
 def suspect_names(path):
-    tree = ast.parse(pathlib.Path(path).read_text(), filename=str(path))
+    tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"), filename=str(path))
     assigned_at = {}          # name -> earliest line it is bound
     used_at = []              # (name, line, at_module_level)
 

@@ -203,7 +203,18 @@ class Page:
         def _no_socket(*a, **k):
             self.socket_attempts.append(a)
             raise RuntimeError("page tests never open a socket")
-        monkeypatch.setattr(socket.socket, "connect", _no_socket)
+
+        # On Windows, asyncio builds its event loop's wake-up pipe from a socket pair, which
+        # Python makes by connecting to itself on the loopback address. That never leaves the
+        # machine, so it is let through; any other address still fails the test.
+        _real_connect = socket.socket.connect
+
+        def _loopback_only(sock, address, *a, **k):
+            host = address[0] if isinstance(address, tuple) and address else address
+            if host in ("127.0.0.1", "::1"):
+                return _real_connect(sock, address, *a, **k)
+            return _no_socket(address)
+        monkeypatch.setattr(socket.socket, "connect", _loopback_only)
         monkeypatch.setattr(socket, "create_connection", _no_socket)
 
         self.target, self.source = FakeTarget(), FakeSource()

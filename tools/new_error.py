@@ -179,7 +179,7 @@ def _ui_sections():
     missing plain-language rule is cosmetic for them. Read from app.py rather than duplicated
     here, so this cannot drift into reporting a problem that was fixed."""
     try:
-        src = (ROOT / "app.py").read_text()
+        src = (ROOT / "app.py").read_text(encoding="utf-8")
         block = re.search(r"_handled_kinds\s*=\s*\{(.*?)\}", src, re.S).group(1)
         return set(re.findall(r'"([a-z_]+)"', block))
     except Exception:
@@ -191,7 +191,7 @@ def _report_gaps():
     operator as raw platform prose, which is the thing the corpus test cannot see."""
     if not CORPUS.exists():
         sys.exit(f"no corpus at {CORPUS}")
-    rows = [json.loads(l) for l in CORPUS.read_text().splitlines() if l.strip()]
+    rows = [json.loads(l) for l in CORPUS.read_text(encoding="utf-8").splitlines() if l.strip()]
     by_kind = {}
     for rec in rows:
         for f in classify_import_errors([{"name": rec.get("name") or "unknown",
@@ -266,7 +266,7 @@ def main():
 
     known = set()
     if CORPUS.exists():
-        known = {json.loads(l)["error"] for l in CORPUS.read_text().splitlines() if l.strip()}
+        known = {json.loads(l)["error"] for l in CORPUS.read_text(encoding="utf-8").splitlines() if l.strip()}
 
     unhandled, already = [], 0
     for rec in recs:
@@ -290,7 +290,7 @@ def main():
     if args.add_to_corpus and unhandled:
         new = [r for r in unhandled if r["error"] not in known]
         if new:
-            with open(CORPUS, "a") as fh:
+            with open(CORPUS, "a", encoding="utf-8") as fh:
                 for r in new:
                     fh.write(json.dumps({"name": r.get("name") or "unknown",
                                          "type": r.get("type"),

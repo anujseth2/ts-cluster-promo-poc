@@ -1,6 +1,7 @@
 """Page tests: TML Validation's combined apply, run through the real app.py (tests/validation_page.py).
 """
 import os
+import re
 import socket
 from pathlib import Path
 
@@ -228,7 +229,8 @@ def test_a_write_failing_partway_leaves_the_bundle_and_offers_no_stale_plan(tmp_
     assert p.target.writes() == [("apply", "lb"), ("apply", "om")]
     assert _validates(p) == []
     assert "week" in _columns(p, "fact_sales")
-    assert "logs/snapshots" in p.texts(), "the way back stays on screen after the refresh"
+    assert re.search(r"logs[\\/]snapshots", p.texts()), \
+        "the way back stays on screen after the refresh"
     p.refresh()
     assert p.checkbox("casc_pick_om") is None and "Validation passed" not in p.texts()
     assert p.button("next_3").disabled, "Next waits for Validate against target"
@@ -371,7 +373,7 @@ def test_single_pass_clean_up_keeps_the_bundle_ticks(tmp_path, monkeypatch):
 
 
 def test_the_target_plan_sequence_has_one_home():
-    src = (REPO / "app.py").read_text()
+    src = (REPO / "app.py").read_text(encoding="utf-8")
     for name in ("snapshot_plan(", "dry_run_plan(", "apply_order(", "missing_capabilities("):
         assert name not in src, f"app.py calls {name} itself; run_plan owns the sequence"
 
