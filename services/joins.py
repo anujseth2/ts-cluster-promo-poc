@@ -12,7 +12,7 @@ Two questions come up around a dropped column, and both are about joins:
 """
 import re
 
-from services.import_diagnostics import _parse_edoc, _refs_any
+from services.import_diagnostics import _parse_edoc, _refs_any, fact_entries
 
 
 def model_joins(doc) -> list:
@@ -159,7 +159,12 @@ def join_key_impact(items, drops) -> list:
                 continue
             before = _components(ids, all_edges)
             after = _components(ids, kept_edges)
-            main = max(after, key=len) if after else set()
+            # The part to keep holds the fact (see import_diagnostics._reachable); the largest
+            # part only when no join gives a direction.
+            facts = fact_entries(node)
+            main = set().union(*[c for c in after if {n.lower() for n in c} & facts])
+            if not main:
+                main = max(after, key=len) if after else set()
             cut = sorted(n for n in ids if n not in main
                          and any(n in comp and comp & main for comp in before))
             lost = [c.get("name") or "" for c in node.get("columns") or []

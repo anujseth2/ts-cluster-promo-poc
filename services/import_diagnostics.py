@@ -504,11 +504,91 @@ def joined_tables(node) -> set:
     return out
 
 
+def _entry_table(node) -> dict:
+    """{lowercased alias or name: lowercased table name} for a model's entries."""
+    out = {}
+    for mt in node.get("model_tables") or []:
+        nm = (mt.get("name") or "").lower()
+        out[nm] = out.get(nm) or nm
+        if mt.get("alias"):
+            out[mt["alias"].lower()] = nm
+    return out
+
+
+def fact_entries(node) -> set:
+    """Lowercased ids (alias, else name) of a model's fact tables: on the many side of a join and
+    on the one side of none. Read from join cardinality, which ThoughtSpot writes on every join it
+    exports from whichever end declares it (verified on ps-internal 2026-12-07: a fact declaring
+    MANY_TO_ONE to its dims, and GSK's Source Of Business, where each dim declares ONE_TO_MANY to
+    the fact). Empty when no join gives a direction (ONE_TO_ONE, MANY_TO_MANY, or none written)."""
+    many, one = set(), set()
+    for mt in node.get("model_tables") or []:
+        frm = (mt.get("alias") or mt.get("name") or "").lower()
+        for j in mt.get("joins") or []:
+            w = (j.get("with") or "").lower()
+            card = (j.get("cardinality") or "").upper()
+            if card == "MANY_TO_ONE":
+                many.add(frm)
+                one.add(w)
+            elif card == "ONE_TO_MANY":
+                many.add(w)
+                one.add(frm)
+    return many - one
+
+
+def _source_facts(source_items) -> dict:
+    """{lowercased model name: lowercased fact TABLE names} from the source's models."""
+    out = {}
+    for it in source_items or []:
+        try:
+            doc = _parse_edoc(it)
+        except Exception:
+            continue
+        for key in ("model", "worksheet"):
+            node = doc.get(key)
+            if node:
+                ent = _entry_table(node)
+                out[(node.get("name") or "").lower()] = {ent.get(f, f) for f in fact_entries(node)}
+    return out
+
+
+def _reachable(node, facts) -> set:
+    """Lowercased names of the tables the model's fact reaches through its joins. A join key
+    dropped from every join of the fact leaves the fact on its own and the rest cut off from it,
+    not the other way round: ThoughtSpot refuses the model either way ("Schema validation failed"
+    for a lone table and for two separately joined groups, ps-internal 2026-12-07), and the part
+    to keep is the one holding the fact. With no fact present (no join direction in the source,
+    or the fact itself was dropped), every table some join still touches counts as reached."""
+    ent = _entry_table(node)
+    present = set(ent.values())
+    facts = {f for f in facts or () if f in present}
+    if not facts:
+        return joined_tables(node)
+    adj = {t: set() for t in present}
+    for mt in node.get("model_tables") or []:
+        a = (mt.get("name") or "").lower()
+        for j in mt.get("joins") or []:
+            b = ent.get((j.get("with") or "").lower())
+            if b in adj:
+                adj[a].add(b)
+                adj[b].add(a)
+    seen, stack = set(), list(facts)
+    while stack:
+        t = stack.pop()
+        if t not in seen:
+            seen.add(t)
+            stack.extend(adj[t] - seen)
+    return seen
+
+
 def cut_off_by_drops(source_items, items) -> set:
-    """Lowercased names of the tables that a join touches in the source's version of a model but
-    no longer touches in the promoted version: what this run's drops really cut off. A table that
-    was never joined in the source, or a model with no source version, is not counted."""
-    def _joined(its):
+    """Lowercased names of the tables the model's fact reached in the source's version of a model
+    but no longer reaches in the promoted version (see _reachable): what this run's drops really
+    cut off. A table that was never joined in the source, or a model with no source version, is
+    not counted, and neither is the fact."""
+    facts = _source_facts(source_items)
+
+    def _reached(its):
         out = {}
         for it in its or []:
             try:
@@ -518,11 +598,12 @@ def cut_off_by_drops(source_items, items) -> set:
             for key in ("model", "worksheet"):
                 node = doc.get(key)
                 if node and len(node.get("model_tables") or []) > 1:
-                    out[(node.get("name") or "").lower()] = (
-                        joined_tables(node),
+                    name = (node.get("name") or "").lower()
+                    out[name] = (
+                        _reachable(node, facts.get(name)),
                         {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []})
         return out
-    before, after = _joined(source_items), _joined(items)
+    before, after = _reached(source_items), _reached(items)
     cut = set()
     for model, (now, present) in after.items():
         if model in before:
@@ -540,7 +621,7 @@ def confirmed_table_drops(source_items, items, drops, rounds=6) -> dict:
     out = {}
     for _ in range(rounds):
         cut = cut_off_by_drops(source_items, sim)
-        new = {f["table"].lower(): f for f in table_cleanup_findings(sim)
+        new = {f["table"].lower(): f for f in table_cleanup_findings(sim, source_items)
                if (f["reason"] == "empty" or f["table"].lower() in cut)
                and f["table"].lower() not in out}
         if not new:
@@ -550,7 +631,7 @@ def confirmed_table_drops(source_items, items, drops, rounds=6) -> dict:
     return out
 
 
-def table_cleanup_findings(items):
+def table_cleanup_findings(items, source_items=None):
     """Tables that must be pruned WHOLE after column drops — the platform reports these only as
     opaque failures the reviewer can't act on, so detect them statically:
 
@@ -563,7 +644,13 @@ def table_cleanup_findings(items):
     Both resolve by dropping the whole table (drop_tables cascades its model_tables entry, joins,
     surfaced columns, formulas and vizzes) AND removing the table's own TML from the set. Returns
     findings kind 'drop_table' with a `reason`, deduped by table name (empty wins over
-    disconnected). A single-table model is never flagged as disconnected."""
+    disconnected). A single-table model is never flagged as disconnected.
+
+    Pass `source_items` (the models before the drops) whenever they are at hand: the fact is read
+    from their join cardinality, and only what the fact no longer reaches is disconnected, never
+    the fact. Without them a table counts as disconnected when no join touches it, which flags the
+    fact too once every one of its joins used a dropped key."""
+    facts_by_model = _source_facts(source_items) if source_items else {}
     empty, disconnected = {}, {}
     for item in items:
         try:
@@ -583,15 +670,20 @@ def table_cleanup_findings(items):
             mts = node.get("model_tables") or []
             if len(mts) <= 1:
                 continue   # single-table model — nothing to disconnect
-            connected = joined_tables(node)
+            facts = facts_by_model.get((node.get("name") or "").lower(), set())
+            connected = _reachable(node, facts)
+            kept = sorted(f for f in facts if f in connected)
             for mt in mts:
                 nm = mt.get("name") or ""
                 if nm and nm.lower() not in connected:
+                    why = (f"is no longer joined to the model's fact ({', '.join(kept)}): a join "
+                           f"key was dropped" if kept else
+                           "lost its join(s) — its join key was dropped —")
                     disconnected[nm.lower()] = {
                         "kind": "drop_table", "object": nm, "table": nm, "reason": "disconnected",
-                        "error": (f"Table '{nm}' lost its join(s) — its join key was dropped — so "
-                                  f"it's unreachable in the model. Drop the table, or restore the "
-                                  f"join-key column in the target warehouse to keep it.")}
+                        "error": (f"Table '{nm}' {why}, so it's unreachable in the model. Drop "
+                                  f"the table, or restore the join-key column in the target "
+                                  f"warehouse to keep it.")}
     out = list(empty.values())
     out += [f for k, f in disconnected.items() if k not in empty]
     return out
@@ -752,7 +844,7 @@ def set_aside_warehouse_missing(items, cdw_map, connection=""):
     if not found:
         return items, []
     out, _ = drop_columns(items, {f"{f['object']}::{f['column']}" for f in found})
-    cut = {f["table"] for f in table_cleanup_findings(out)}
+    cut = {f["table"] for f in table_cleanup_findings(out, items)}
     if cut:
         out, _ = prune_tables_whole(out, cut)
     return out, found

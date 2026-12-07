@@ -2381,7 +2381,10 @@ elif step == 2:
             _record_drop(_man)
             st.session_state.setdefault("skip_columns", set()).update(_dropset)
             st.session_state.setdefault("dropped_col_names", set()).update(_dropset)
-            _emptied = {ff["table"] for ff in table_cleanup_findings(fixed)}
+            # Only what these drops empty or cut off from the fact (D7); anything else flagged is
+            # left for the operator on "Tables to drop whole".
+            _emptied = {ff["table"] for ff in confirmed_table_drops(
+                st.session_state.get("_source_raw_items") or [], st.session_state.transformed_items, _dropset).values()}
             if _emptied:
                 fixed, _ts = _prune_tables_whole(fixed, _emptied)
                 st.session_state.setdefault("prune_tables", set()).update(_emptied)
@@ -2937,7 +2940,8 @@ elif step == 3:
                 _record_drop(_sman)
                 st.session_state.setdefault("skip_columns", set()).update(_sdrop)       # durable
                 st.session_state.setdefault("dropped_col_names", set()).update(_sdrop)
-                _semptied = {ff["table"] for ff in table_cleanup_findings(_fixed)}
+                _semptied = {ff["table"] for ff in confirmed_table_drops(
+                    st.session_state.get("_source_raw_items") or [], st.session_state.transformed_items, _sdrop).values()}
                 if _semptied:
                     _fixed, _sts = _prune_tables_whole(_fixed, _semptied)
                     st.session_state.setdefault("prune_tables", set()).update(_semptied)
@@ -3040,7 +3044,8 @@ elif step == 3:
                 # STATIC detectors first — no server calls. These explain most "opaque" failures:
                 # dangling [formula_<name>] refs, and tables emptied/disconnected by earlier drops.
                 # ThoughtSpot reports all three only as an unnamed "Schema validation failed".
-                _static = dangling_reference_findings(work) + table_cleanup_findings(work)
+                _static = (dangling_reference_findings(work)
+                           + table_cleanup_findings(work, st.session_state.get("_source_raw_items") or []))
                 if opaque and _static:
                     # Static detection explains the opaque error — use it and SKIP the slow per-file
                     # isolation (which fires one warehouse validate per table).
@@ -3129,7 +3134,7 @@ elif step == 3:
                 # those column drops must be pruned WHOLE — else they fail import as "0 columns" /
                 # "No matches found for table". Combine any drop_table findings above with a fresh
                 # post-drop scan, so the probe converges instead of dead-ending on the opaque error.
-                _tf = table_cleanup_findings(work)
+                _tf = table_cleanup_findings(work, st.session_state.get("_source_raw_items") or [])
                 for f in _tf:
                     seen.setdefault(finding_key(f), f)
                     tbl_set.add(f["table"])
@@ -3941,7 +3946,8 @@ elif step == 3:
                         # WHOLE table + cascade its refs, or import hard-fails "0 columns" /
                         # "No matches found for table". The discovery loop already does this on its
                         # copy; the manual-apply path must too, else the emptied table ships as-is.
-                        _emptied = {f["table"] for f in table_cleanup_findings(fixed)}
+                        _emptied = {f["table"] for f in confirmed_table_drops(
+                            st.session_state.get("_source_raw_items") or [], st.session_state.transformed_items, drop_set).values()}
                         if _emptied:
                             fixed, _ts = _prune_tables_whole(fixed, _emptied)
                             st.session_state.setdefault("prune_tables", set()).update(_emptied)
