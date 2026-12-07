@@ -23,6 +23,10 @@ from services.tml_transformer import (
     feedback_key,
     filter_feedback,
 )
+from services.resolution_apply import (
+    CLEANUP_CACHE_KEYS, record_drop, recase_map, collect_ticks, bundle_part, remember, settle,
+    is_empty,
+)
 from services.import_diagnostics import (
     classify_import_errors, drop_columns, silent_drop_findings, column_dependents, column_usage,
     drop_vizzes, table_drop_preview, drop_tables, warehouse_missing_findings, friendly_error,
@@ -39,9 +43,8 @@ from services.import_diagnostics import (
     all_or_none_outcome, NOT_IMPORTED,
 )
 from services.target_cascade import (
-    plan_tree, subtree_actions, tree_lines, dry_run_plan, snapshot_plan, delete_after_snapshot,
-    apply_order,
-    planned_names, missing_capabilities, stale_after_apply,
+    plan_tree, subtree_actions, tree_lines, delete_after_snapshot,
+    run_plan, plan_signature, join_key_signature,
 )
 from services.table_matcher import column_signature
 from services.version_info import version_info, version_label
@@ -427,17 +430,10 @@ def _bump_editor(editor_base):
 
 def _record_drop(man):
     """Accumulate a drop_columns manifest (columns/vizzes/joins/formulas) into session counters
-    for the Import Results report."""
-    st.session_state.dropped_cols_count = st.session_state.get("dropped_cols_count", 0) + man.get("columns", 0)
-    st.session_state.dropped_vizs_count = st.session_state.get("dropped_vizs_count", 0) + man.get("vizzes", 0)
-    st.session_state.dropped_joins_count = st.session_state.get("dropped_joins_count", 0) + man.get("joins", 0)
-    # Every name the drop actually removed — the physical table columns AND the model columns /
-    # formulas that came out with them. A set, because a re-export re-applies the durable skip set
-    # and would otherwise pile up duplicates. Drives the cascade rows in the column-detail table.
-    if man.get("column_names"):
-        st.session_state.setdefault("dropped_cascade_names", set()).update(man["column_names"])
-    if man.get("formulas"):
-        st.session_state.setdefault("dropped_formula_names", []).extend(man["formulas"])
+    for the Import Results report. dropped_cascade_names is every name the drop actually removed,
+    the physical columns AND the model columns / formulas that came out with them, as a set so a
+    re-export re-applying the durable skip set does not pile up duplicates."""
+    record_drop(st.session_state, man)
 
 
 def _log_validate(files, results):
@@ -738,14 +734,99 @@ def _join_key_warning(drops) -> None:
                    "it to the warehouse) unless the model really should lose these joins.")
 
 
-def _recase_map(scoped_to_case: dict) -> dict:
-    """{"Table::col": casing} -> the {table_lower: {col_lower: casing}} shape recasing takes."""
-    out = {}
-    for _sk, _case in (scoped_to_case or {}).items():
-        _t, _, _c = _sk.partition("::")
-        if _t and _c and _case:
-            out.setdefault(_t.strip().lower(), {})[_c.strip().lower()] = _case
+
+def _target_confirm(acts, prefix) -> bool:
+    """The confirmation a target plan needs before anything is written: what it changes, DELETE,
+    and, when it removes a join key, a separate acknowledgement. Both widgets are keyed to the
+    plan (`<prefix>_del_confirm::<plan signature>`, `<prefix>_jk_ack::<join-key signature>`), so a
+    DELETE typed for one plan is never carried over to a bigger one. True when confirmed."""
+    st.error("**This will change `" + _cluster_host("target")
+             + f"`: {len(acts)} object(s).** Every one's current TML is saved first, and the whole "
+               "plan is validated against the target before a single write. There is no undo: the "
+               "saved TML is the way back. Type **DELETE** to confirm.")
+    typed = st.text_input("Confirm", key=f"{prefix}_del_confirm::{plan_signature(acts)}",
+                          label_visibility="collapsed", placeholder="type DELETE")
+    # A join key takes joins, and the tables they connected, out of the model on the target. The
+    # owner can choose that, but separately and knowingly: it changes how the model joins, not
+    # just what it shows.
+    jka = [a for a in acts if a.get("join_key")]
+    ack = True
+    if jka:
+        n_joins = sum(len(a["join_key"]["joins"]) for a in jka)
+        tables = sorted({t for a in jka for t in a["join_key"]["tables"]})
+        st.warning(
+            "**This removes a join key on the target.**\n\n"
+            + "\n".join(
+                f"- **{a['name']}**: {len(a['join_key']['joins'])} join(s) go ("
+                + ", ".join(f"`{j['from']}` → `{j['with']}`" for j in a["join_key"]["joins"]) + ")"
+                + (", cutting off " + ", ".join(f"`{t}`" for t in a["join_key"]["cut_off"])
+                   + ", which are removed from the model" if a["join_key"]["cut_off"] else "")
+                + (", with the columns " + ", ".join(
+                    f"`{c}`" for c in a["join_key"]["lost_columns"])
+                   if a["join_key"]["lost_columns"] else "")
+                for a in jka)
+            + "\n\nAnything built on those columns is in the plan above. Results from this model "
+              "can change: it no longer joins through these tables.")
+        ack = st.checkbox(
+            f"I understand this removes {n_joins} join(s)"
+            + (f" and {len(tables)} table(s) ({', '.join(tables)})" if tables else "")
+            + " from the model on the target.",
+            key=f"{prefix}_jk_ack::{join_key_signature(acts)}")
+    return typed.strip().upper() == "DELETE" and bool(ack)
+
+
+def _run_target_plan(pt, write):
+    """Run a confirmed clean-up plan (`pending_target`) with every safeguard
+    (target_cascade.run_plan), saving each object's TML under logs/snapshots/<time>/ first, and
+    log it to logs/target_deletes.jsonl. `write(line)` shows progress. Returns run_plan's
+    outcome."""
+    import datetime as _dt
+    snapdir = (Path(__file__).parent / "logs" / "snapshots"
+               / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+
+    def _write_snap(name, text):
+        snapdir.mkdir(parents=True, exist_ok=True)
+        (snapdir / name).write_text(text)
+        return str(snapdir / name)
+
+    acts = pt["actions"]
+    out = run_plan(acts, pt["client"], pt["fetch_tml"], pt["validate"], _write_snap, report=write)
+    if out["status"] != "refused" or out["results"]:
+        authors = pt.get("authors") or {}
+        _log_target_delete(
+            _cluster_host("target"), team_name,
+            [{"id": a["id"], "name": a.get("name"), "type": a["type"], "action": a["action"],
+              "author": authors.get(a["id"], ""), "columns": a.get("removed") or []}
+             for a in acts], out["results"], snapshot=out.get("snapshot_dir"))
     return out
+
+
+def _bundle_notes(summary) -> list:
+    """What the bundle part of the combined apply changed, as report lines."""
+    parts = []
+    if summary.get("realigned"):
+        parts.append(f"{len(summary['realigned'])} column type(s) realigned")
+    if summary.get("recased"):
+        parts.append(f"{len(summary['recased'])} column(s) recased")
+    if summary.get("dropped"):
+        parts.append(f"{len(summary['dropped'])} column(s) dropped")
+    if summary.get("pruned"):
+        parts.append(f"{len(summary['pruned'])} table(s) dropped whole")
+    return [("In the promotion: " + ", ".join(parts) + ".") if parts
+            else "Nothing in the promotion was changed."]
+
+
+def _show_apply_report() -> None:
+    """The combined apply's outcome, shown once after the page refreshes (design D8)."""
+    rep = st.session_state.pop("_apply_report", None)
+    if not rep:
+        return
+    text = "\n\n".join(ln for ln in rep.get("lines") or [] if ln)
+    {"applied": st.success, "lagging": st.info, "blocked": st.error, "refused": st.error,
+     "stopped": st.error, "request_failed": st.warning}.get(rep.get("kind"), st.info)(text)
+
+
+_recase_map = recase_map
 
 
 def _dbx_creds(side: str):
@@ -3473,6 +3554,7 @@ elif step == 3:
         # long after the tool stopped asking for it — which is why an integer-width change can
         # still be in the bundle even though nothing flags it any more. Show what is active and
         # give it an undo; a full Reset was previously the only way out.
+        _show_apply_report()
         _pruned_re = st.session_state.pop("_realign_pruned", None)
         if _pruned_re:
             st.info("Dropped **" + str(len(_pruned_re)) + "** stale type realignment(s) that no "
@@ -3530,6 +3612,10 @@ elif step == 3:
         # run; otherwise from the single latest validate. `_discovered` also switches Stage-2 to a
         # single "Apply all" (no per-section re-validate round-trips).
         _discovered = bool(st.session_state.get("discovered_findings"))
+        # The clean-up ticked in "What the target holds", for the single action at the bottom in
+        # dry-run mode (design D1). A local of this run, never a session key, so it cannot
+        # outlive the ticks it came from. None when the panel did not render or nothing is ticked.
+        pending_target = None
         if val_errors or _discovered:
             _all_found   = (st.session_state.get("discovered_findings")
                             or classify_import_errors(val_errors))
@@ -4090,10 +4176,9 @@ elif step == 3:
                     # a reference even when the blocking names stay the same.
                     _walk_key = (tuple(sorted(_blk_names)), tuple(sorted(_blk_scan_names)))
                     if st.session_state.get("_casc_key") != _walk_key:
-                        for _k in ("_casc_nodes", "_casc_roots", "_casc_blocked", "_casc_disp",
-                                   "_casc_authors", "_casc_unres", "_casc_joins", "_casc_inpromo",
-                                   "_casc_res_err"):
-                            st.session_state.pop(_k, None)
+                        for _k in CLEANUP_CACHE_KEYS:
+                            if _k != "_casc_key":
+                                st.session_state.pop(_k, None)
                     if "_casc_nodes" not in st.session_state:
                         with st.spinner("Reading the target and walking its dependency tree…"):
                             try:
@@ -4269,17 +4354,37 @@ elif step == 3:
                                      help="Walk the target again. The list above is a snapshot "
                                           "taken when this panel loaded, so use this if anything "
                                           "on the target has changed since."):
-                            for _k in ("_casc_nodes", "_casc_roots", "_casc_blocked",
-                                       "_casc_disp", "_casc_authors", "_casc_unres", "_casc_joins",
-                                       "_casc_inpromo", "_casc_res_err"):
-                                st.session_state.pop(_k, None)
+                            for _k in CLEANUP_CACHE_KEYS:
+                                if _k != "_casc_key":
+                                    st.session_state.pop(_k, None)
                             st.rerun()
 
                         # Selecting a root takes its whole subtree. No cluster calls here: the
                         # walk above already decided what happens to every object.
                         _acts = subtree_actions(_nodes, _picked_roots)
 
-                        if _cblk:
+                        if _discovered:
+                            # Dry-run mode: the ticks are applied by the single action at the
+                            # bottom, with the rest of the page's resolutions (design D1).
+                            if _cblk:
+                                st.error(
+                                    f"**{len(_cblk)} object(s) in the tree cannot be planned**, "
+                                    "so the clean-up will not run: applying the rest would "
+                                    "change the target and still leave the import blocked.\n\n"
+                                    + "\n".join(f"- **{b['name'] or b['id']}** — {b['reason']}"
+                                                for b in _cblk)
+                                    + "\n\nResolve these first, or have someone who can see "
+                                      "them do it, then re-read the target. Untick every root "
+                                      "above to apply the rest of this page without it.")
+                            if _acts:
+                                pending_target = {
+                                    "actions": _acts, "blocked": _cblk, "authors": _authors,
+                                    "fetch_tml": _c_tml, "validate": _c_validate,
+                                    "client": _tgtc}
+                                st.caption("Ticked clean-up is applied by **Apply all "
+                                           "resolutions** at the bottom of the page, together "
+                                           "with the resolutions ticked in between.")
+                        elif _cblk:
                             # All-or-nothing by design. Applying the reachable part would destroy
                             # content on the target AND leave the import blocked by whatever could
                             # not be reached, which is strictly worse than not starting.
@@ -4292,218 +4397,44 @@ elif step == 3:
                                 + "\n\nResolve these first, or have someone who can see them do "
                                   "it, then re-read the target.")
                         elif _acts:
+                            # Single-pass mode: the panel keeps its own Apply, on the same
+                            # confirmation, sequence and settling as the single action.
                             _ns = sum(1 for a in _acts if a["action"] == "strip_columns")
                             _nt = sum(1 for a in _acts if a["action"] == "remove_tiles")
                             _nd = sum(1 for a in _acts if a["action"] == "delete")
-                            st.error(
-                                "**This will change `" + _cluster_host("target")
-                                + f"`: {len(_acts)} object(s).** Every one's current TML is saved "
-                                  "first, and the whole plan is validated against the target "
-                                  "before a single write. There is no undo: the saved TML is the "
-                                  "way back. Type **DELETE** to confirm.")
-                            _tb = st.text_input("Confirm", key="blk_del_confirm",
-                                                label_visibility="collapsed",
-                                                placeholder="type DELETE")
-                            # A join key takes joins, and the tables they connected, out of the
-                            # model on the target. The owner can choose that, but separately and
-                            # knowingly: it changes how the model joins, not just what it shows.
-                            _jka = [a for a in _acts if a.get("join_key")]
-                            _jk_ok = True
-                            if _jka:
-                                _jn = sum(len(a["join_key"]["joins"]) for a in _jka)
-                                _jt = sorted({t for a in _jka for t in a["join_key"]["tables"]})
-                                st.warning(
-                                    "**This removes a join key on the target.**\n\n"
-                                    + "\n".join(
-                                        f"- **{a['name']}**: {len(a['join_key']['joins'])} "
-                                        "join(s) go ("
-                                        + ", ".join(f"`{j['from']}` → `{j['with']}`"
-                                                    for j in a["join_key"]["joins"]) + ")"
-                                        + (", cutting off " + ", ".join(
-                                            f"`{t}`" for t in a["join_key"]["cut_off"]) +
-                                           ", which are removed from the model"
-                                           if a["join_key"]["cut_off"] else "")
-                                        + (", with the columns " + ", ".join(
-                                            f"`{c}`" for c in a["join_key"]["lost_columns"])
-                                           if a["join_key"]["lost_columns"] else "")
-                                        for a in _jka)
-                                    + "\n\nAnything built on those columns is in the plan above. "
-                                      "Results from this model can change: it no longer joins "
-                                      "through these tables.")
-                                _jk_ok = st.checkbox(
-                                    f"I understand this removes {_jn} join(s)"
-                                    + (f" and {len(_jt)} table(s) ({', '.join(_jt)})" if _jt else "")
-                                    + " from the model on the target.",
-                                    key="blk_jk_ack")
+                            _blk_ok = _target_confirm(_acts, "blk")
                             if st.button(f"Apply — {_ns} model(s) stripped, {_nt} board(s) "
                                          f"trimmed, {_nd} deleted", key="blk_del_go",
-                                         disabled=(_tb.strip().upper() != "DELETE"
-                                                   or not _jk_ok)):
-                                import datetime as _dt
-                                _snapdir = (Path(__file__).parent / "logs" / "snapshots"
-                                            / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
-
-                                def _write_snap(_n, _t):
-                                    _snapdir.mkdir(parents=True, exist_ok=True)
-                                    (_snapdir / _n).write_text(_t)
-                                    return str(_snapdir / _n)
-
-                                _res_b, _okn, _go = {}, 0, True
+                                         disabled=not _blk_ok):
                                 with st.status("Changing the target…", expanded=True) as _bs:
-                                    # 0. Check the MACHINERY, not just the data. Everything below
-                                    #    proves the target will accept the TML; none of it proves
-                                    #    this process can send it. Streamlit caches the client
-                                    #    with @st.cache_resource, so a long-running session holds
-                                    #    one built when it started and a newly deployed method is
-                                    #    simply absent from it. That failed mid-cascade on
-                                    #    2026-09-24 with one object already deleted.
-                                    _miss = missing_capabilities(_acts, _tgtc)
-                                    if _miss:
-                                        _bs.update(
-                                            label="Stopped before changing anything: this session "
-                                                  "is running an out-of-date client, missing "
-                                                  + ", ".join(f"`{m}`" for m in _miss)
-                                                  + ". Restart the app (the client is cached for "
-                                                    "the life of the process) and try again.",
-                                            state="error")
-                                        _go = False
-                                    # 1. Save what is there now. A snapshot that cannot be taken
-                                    #    is itself a reason to stop: without it there is no way
-                                    #    back from any of what follows.
-                                    try:
-                                        if _go:
-                                            _bs.write("Saving each object's current TML…")
-                                            _paths = snapshot_plan(_acts, _c_tml, _write_snap)
-                                            _bs.write(f"✓ saved {len(_paths)} file(s) to "
-                                                      f"`{_snapdir}`")
-                                    except Exception as _e:
-                                        _bs.update(label=f"Stopped before changing anything: {_e}",
-                                                   state="error")
-                                        _go = False
-                                    # 2. Validate the WHOLE plan before writing any of it.
-                                    if _go:
-                                        _bs.write("Validating the whole plan against the target…")
-                                        _probs = dry_run_plan(_acts, _c_validate,
-                                                              planned_names(_acts))
-                                        for _p in _probs:
-                                            _bs.write(f"✗ {_p.get('name') or _p['id']}: "
-                                                      f"{_p['error']}")
-                                        if _probs:
-                                            _bs.update(label="The plan does not validate, so "
-                                                             "nothing was changed on the target.",
-                                                       state="error")
-                                            _go = False
-                                        else:
-                                            _bs.write("✓ the whole plan validates")
-                                    # 3. Write it, leaves first: a model can only lose the column
-                                    #    once nothing below it still references it.
-                                    if _go:
-                                        for _a in apply_order(_acts):
-                                            _nm = _a.get("name") or _a["id"]
-                                            try:
-                                                if _a["action"] == "delete":
-                                                    _okb, _, _det = \
-                                                        _tgtc.delete_metadata_verified(
-                                                            _a["type"], _a["id"])
-                                                else:
-                                                    _okb, _det = _tgtc.apply_tml_verified(
-                                                        _a["id"], _a["new_edoc"],
-                                                        **(_a.get("verify") or {}))
-                                            except Exception as _e:
-                                                _okb, _det = False, str(_e)
-                                            _res_b[_a["id"]] = _det or ("ok" if _okb else "failed")
-                                            _bs.write(("✓ " if _okb else "✗ ")
-                                                      + f"{_nm}: {_res_b[_a['id']]}")
-                                            if _okb:
-                                                _okn += 1
-                                            else:
-                                                # Stop rather than carry on: the rest of the plan
-                                                # assumes this one succeeded.
-                                                _bs.write("Stopping here. What was already "
-                                                          "applied stays applied — re-import the "
-                                                          f"TML in `{_snapdir}` to put it back.")
-                                                break
-                                    _log_target_delete(
-                                        _cluster_host("target"), team_name,
-                                        [{"id": a["id"], "name": a.get("name"), "type": a["type"],
-                                          "action": a["action"],
-                                          "author": _authors.get(a["id"], ""),
-                                          "columns": a.get("removed") or []}
-                                         for a in _acts], _res_b)
-                                    if _go:
-                                        _bs.update(
-                                            label=(f"Applied {_okn} of {len(_acts)} "
-                                                   "(logged to logs/target_deletes.jsonl)"),
-                                            state="complete" if _okn == len(_acts) else "error")
-                                if _go and _okn == len(_acts):
-                                    # "Applied 5 of 5" says the cascade worked. It says nothing
-                                    # about whether the import is clear now, and those are
-                                    # different claims — a cascade can succeed completely and
-                                    # leave the promotion blocked by a root nobody ticked, or by
-                                    # something this account cannot see. Only the platform can
-                                    # answer the second one, so ask it rather than predict it.
+                                    _outcome = _run_target_plan(
+                                        {"actions": _acts, "client": _tgtc, "fetch_tml": _c_tml,
+                                         "validate": _c_validate, "authors": _authors},
+                                        _bs.write)
+                                    _bs.update(label=_outcome["reason"],
+                                               state=("complete" if _outcome["status"] == "applied"
+                                                      else "error"))
+                                _validation = None
+                                if _outcome["status"] == "applied":
+                                    # "Applied 5 of 5" says the cascade worked, not that the
+                                    # import is clear now: a root nobody ticked, or something this
+                                    # account cannot see, can still block it. Only the platform
+                                    # can answer that, so ask it.
                                     _ff2 = [i for i in
                                             (st.session_state.get("transformed_items") or [])
                                             if i.get("info", {}).get("name") not in skip_objects]
-                                    _perr = _pok = None
                                     with st.status("Asking the target whether the import is "
                                                    "clear now…", expanded=True) as _vs:
                                         try:
                                             _perr, _pok = _revalidate_target_only(_ff2)
+                                            _validation = {"errors": _perr, "ok": _pok}
+                                            _vs.update(state="complete", expanded=False)
                                         except Exception as _e:
-                                            _vs.update(
-                                                label="The cascade applied, but re-checking the "
-                                                      f"target failed: {_e}. Re-run validation "
-                                                      "to see where the import stands.",
-                                                state="error")
-                                        else:
-                                            if _perr and stale_after_apply(
-                                                    [{"error": e.get("error")} for e in _perr],
-                                                    planned_names(_acts)):
-                                                # Everything still named is something this cascade
-                                                # just removed, so the target has not caught up.
-                                                # Reporting that as a failure says the cascade did
-                                                # not work when it did.
-                                                _vs.write("The only objects still named are ones "
-                                                          "this cascade removed.")
-                                                _vs.update(
-                                                    label="Cascade applied. The target is still "
-                                                          "reporting objects that were just "
-                                                          "removed, which means its dependency "
-                                                          "state has not caught up yet. Wait a "
-                                                          "minute and run validation again.",
-                                                    state="complete")
-                                                _perr = []
-                                            elif _perr:
-                                                _vs.write(f"The target still objects to "
-                                                          f"{len(_perr)} file(s).")
-                                                _vs.update(
-                                                    label=f"Cascade applied, but the import is "
-                                                          f"STILL BLOCKED — {len(_perr)} "
-                                                          "file(s) rejected. The blockers are "
-                                                          "listed again below.",
-                                                    state="error")
-                                            else:
-                                                _vs.update(
-                                                    label="Cascade applied, and the target now "
-                                                          "accepts the import.",
-                                                    state="complete")
-                                    for _k in ("blk_del_confirm", "blk_jk_ack", "_casc_key", "_casc_nodes",
-                                               "_casc_roots", "_casc_blocked", "_casc_authors",
-                                               "_casc_unres", "_casc_joins", "_casc_inpromo", "_casc_disp", "_casc_res_err",
-                                               "discovered_findings", "discovered_meta"):
-                                        st.session_state.pop(_k, None)
-                                    for _r in _roots:
-                                        st.session_state.pop(f"casc_pick_{_r}", None)
-                                    if _perr is None:
-                                        # the re-check itself failed; do not leave a stale
-                                        # "passed" or a stale blocker list standing
-                                        st.session_state.pop("validation_errors", None)
-                                        st.session_state.pop("validation_ok", None)
-                                    else:
-                                        st.session_state.validation_errors = _perr
-                                        st.session_state.validation_ok     = _pok
-                                    st.rerun()
+                                            _validation = {"failed": friendly_error(str(_e))[2]}
+                                            _vs.update(state="error", expanded=False)
+                                settle(st.session_state, target=_outcome, actions=_acts,
+                                       validation=_validation, keep_ticks=True)
+                                st.rerun()
 
             # ── type drift: column exists on both sides, types differ ──
             if type_mismatch:
@@ -5156,67 +5087,87 @@ elif step == 3:
                         if _res:
                             st.rerun()
 
-            # ── single "Apply all" — only after discovery produced the complete set ──
+            # ── the single action — only after discovery produced the complete set ──
+            # One button applies everything ticked on this page: the target clean-up, then the
+            # bundle's realigns, recasings, drops and table prunes, then ONE validation (GSK
+            # decision D6, 2026-11-26). Target first, so a refused or stopped clean-up leaves the
+            # promotion exactly as it was; the bundle is computed before anything is written, so a
+            # failure there happens before the target is touched.
             if _discovered:
-                _all_drop, _all_realign, _all_recase = _planned_resolutions(fml_drop, dang_drop)
-                _tbl_now = set(tbl_drop)   # whole tables to prune (empty / disconnected)
+                _ticks = collect_ticks(st.session_state, fml_drop, dang_drop, tbl_drop)
+                _pt = pending_target if (pending_target and pending_target["actions"]) else None
+                _tacts = _pt["actions"] if _pt else []
                 st.divider()
-                _lbl_tbl = f" + {len(_tbl_now)} table(s)" if _tbl_now else ""
-                _lbl_re = ((f"{len(_all_realign)} realign · " if _all_realign else "")
-                           + (f"{len(_all_recase)} recase · " if _all_recase else ""))
+                _lbl = ((f"{len(_tacts)} target object(s)  ·  " if _tacts else "")
+                        + (f"{len(_ticks['realign'])} realign · " if _ticks["realign"] else "")
+                        + (f"{len(_ticks['recase'])} recase · " if _ticks["recase"] else "")
+                        + f"{len(_ticks['drops'])} column(s)"
+                        + (f" + {len(_ticks['tables'])} table(s)" if _ticks["tables"] else "")
+                        + " to drop")
                 st.caption("All of the above was found by validating repeatedly until clean — "
-                           "tick realign or drop, then resolve everything in a single re-validate.")
-                _join_key_warning(_all_drop)
-                if st.button(f"Apply all resolutions & re-validate  ·  {_lbl_re}{len(_all_drop)} column(s){_lbl_tbl} to drop",
-                             type="primary"):
-                    if _all_realign:
-                        fixed, _rn = realign_column_types(st.session_state.transformed_items, _all_realign)
-                        st.session_state.transformed_items = fixed
-                        st.session_state.setdefault("realign_types", {}).update(_all_realign)   # durable
-                    if _all_recase:
-                        fixed, _ = recase_columns(st.session_state.transformed_items,
-                                                  _recase_map(_all_recase))
-                        st.session_state.transformed_items = fixed
-                        st.session_state.setdefault("recase_target_approved", {}).update(_all_recase)
-                    if _all_drop:
-                        fixed, _man = drop_columns(st.session_state.transformed_items, _all_drop)
-                        st.session_state.transformed_items = fixed
-                        _record_drop(_man)
-                        st.session_state.setdefault("dropped_col_names", set()).update(_all_drop)
-                        # Durable like Source Audit drops: a rebuild re-applies them and the team remembers them.
-                        # Only drops scoped to one table; a bare name would strip the column from every table.
-                        st.session_state.setdefault("skip_columns", set()).update(
-                            _k for _k in _all_drop if "::" in _k)
-                    if _tbl_now:
-                        # Prune whole tables (empty / orphaned) and persist so a re-export keeps them
-                        # dropped — mirrors the not-on-target prune path.
-                        pruned, _psum = _prune_tables_whole(st.session_state.transformed_items, _tbl_now)
-                        st.session_state.transformed_items = pruned
-                        st.session_state.setdefault("prune_tables", set()).update(_tbl_now)
-                    filtered_fixed = [i for i in st.session_state.transformed_items
-                                      if i.get("info", {}).get("name") not in skip_objects]
-                    with st.status("Re-validating…", expanded=True) as _rv:
-                        _res = _safe_validate(filtered_fixed, step=lambda _m: _rv.write(_m))
-                        _rv.update(state=("complete" if _res else "error"), expanded=False)
-                        if _res:
-                            _, err, ok = _res
-                            st.session_state.validation_errors = err
-                            st.session_state.validation_ok     = ok
-                            st.session_state.pop("silent_drops", None)
-                            # Clear discovery ONLY after a successful validate — a failed
-                            # re-validate (connection reset) must not throw away the discovered set.
-                            st.session_state.pop("discovered_findings", None)
-                            st.session_state.pop("discovered_meta", None)
-                            st.session_state.pop("wh_drop_selected", None)   # ticks consumed
-                            st.session_state.pop("src_drop_selected", None)
-                            st.session_state.pop("src_type_drop_selected", None)
-                            st.session_state.pop("tm_drop_selected", None)
-                            st.session_state.pop("tm_realign_selected", None)
-                            st.session_state.pop("tc_recase_selected", None)
-                            st.session_state.pop("tc_drop_selected", None)
-                            st.session_state.pop("_source_col_map", None)    # stale after drops
-                    if _res:
-                        st.rerun()
+                           "tick what to clear, realign or drop, then apply everything and "
+                           "validate once.")
+                _join_key_warning(_ticks["drops"])
+                _go_ok, _go_why = True, None
+                if _pt:
+                    if _pt["blocked"]:
+                        _go_ok = False
+                        _go_why = (f"{len(_pt['blocked'])} object(s) in the clean-up tree cannot "
+                                   "be planned (listed above). Untick every clean-up root to "
+                                   "apply the rest of the page.")
+                    else:
+                        _go_ok = _target_confirm(_tacts, "apply_all")
+                        if not _go_ok:
+                            _go_why = ("Type DELETE, and tick the join-key acknowledgement when "
+                                       "one is shown, to change the target.")
+                    if not is_empty(_ticks):
+                        st.caption(
+                            "The clean-up covers what ThoughtSpot has reported so far. A column "
+                            "dropped now can block on another target object, and the validation "
+                            "afterwards will name it.")
+                if st.button(f"Apply all resolutions & re-validate  ·  {_lbl}", type="primary",
+                             key="apply_all_go", disabled=not _go_ok, help=_go_why):
+                    # 1. The bundle, computed; nothing in the session changes yet.
+                    _new_items, _summary = bundle_part(st.session_state.transformed_items, _ticks)
+                    # 2. The target.
+                    _outcome = None
+                    if _pt:
+                        with st.status("Changing the target…", expanded=True) as _bs:
+                            _outcome = _run_target_plan(_pt, _bs.write)
+                            _bs.update(label=_outcome["reason"],
+                                       state=("complete" if _outcome["status"] == "applied"
+                                              else "error"))
+                        if _outcome["status"] != "applied":
+                            settle(st.session_state, target=_outcome, actions=_tacts,
+                                   bundle_changed=_summary["changed"])
+                            st.rerun()
+                    # 3. Commit the bundle, and remember it so a rebuild re-applies it.
+                    st.session_state.transformed_items = _new_items
+                    if _summary["manifest"]:
+                        _record_drop(_summary["manifest"])
+                    remember(st.session_state, _summary)
+                    _log_apply_detail("combined_apply", _summary["dropped"], _summary["manifest"],
+                                      sorted(_summary["pruned"]), _new_items)
+                    # 4. One VALIDATE_ONLY of what will be promoted. No Git, no import.
+                    _ff = [i for i in _new_items
+                           if i.get("info", {}).get("name") not in skip_objects]
+                    with st.status("Validating against the target…", expanded=True) as _rv:
+                        try:
+                            _verr, _vok = _revalidate_target_only(_ff)
+                            _validation = {"errors": _verr, "ok": _vok}
+                            _rv.update(state="complete", expanded=False)
+                        except Exception as _e:
+                            st.session_state._last_validate = {
+                                "ts": "(request failed)", "files": [],
+                                "results": [{"name": "(validation request)", "status": "ERROR",
+                                             "error": str(_e)}]}
+                            _validation = {"failed": friendly_error(str(_e))[2]}
+                            _rv.update(state="error", expanded=False)
+                    # 5. Leave the page in the right state, with a report that survives the rerun.
+                    settle(st.session_state, target=_outcome, actions=_tacts,
+                           bundle_changed=_summary["changed"], validation=_validation,
+                           notes=_bundle_notes(_summary))
+                    st.rerun()
 
         elif "validation_ok" in st.session_state:   # validated, and nothing blocking
             tbls = mdls = leaves = 0

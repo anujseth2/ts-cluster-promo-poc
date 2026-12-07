@@ -1,0 +1,32 @@
+schema: spec-driven
+
+context: |
+  Customers (GSK first) run this Streamlit app on their own Windows machines, so a regression
+  reaches a customer directly.
+  These safeguards must never weaken: typing DELETE before any write to the target cluster; a
+  separate acknowledgement when a join key is removed; a snapshot of every target object before
+  it is written; target writes are all-or-nothing (the cascade refuses to run if any object in it
+  cannot be planned); validation is a dry run and never writes to the target.
+  Most past regressions came from session state shared between features: remembered team choices
+  (services/team_choices.py), skip_columns, prune_tables, realign_types, the recase maps, and the
+  validation and discovery results that _prepare_bundle clears on a rebuild.
+  Tests run with /usr/bin/python3 -m pytest -q (Apple Python 3.9; the Homebrew Pythons on this
+  machine are broken). The tests/test_gsk_replay_*.py files replay real customer runs and must keep
+  passing.
+  "Verified" means a live run on ps-internal through the real UI, a real import, and an idempotent
+  re-run. Scenarios that build and clean up test content are in
+  ~/Downloads/ts-promo-e2e-scenarios/; tokens come from ~/.claude/tools/mint_token.py.
+  ThoughtSpot behaviours already verified: error 14544 lists a model's joins by an internal name
+  (<table>_to_<table>_<suffix>) next to real objects; one 14544 can name several columns; the
+  platform reports only one missing warehouse column per table per validation.
+
+rules:
+  proposal:
+    - State what is out of scope.
+    - Name every safeguard above that the change touches and how it is kept.
+  design:
+    - List every session-state key the change reads or writes, and every other place in the code
+      that reads or writes the same key.
+  tasks:
+    - Each behaviour gets a test that fails before the code is written.
+    - End with a task for the live ps-internal check, a real import and a re-run.

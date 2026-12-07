@@ -522,3 +522,93 @@ def delete_after_snapshot(rows, fetch_tml, write_file, delete, on_result=None):
         if on_result:
             on_result(r, ok, results[r["id"]])
     return results, paths
+
+
+def run_plan(actions, client, fetch_tml, validate, write_snapshot, report=lambda _m: None):
+    """Carry out a confirmed clean-up plan on the target, with every safeguard, in one place.
+
+    The sequence the "What the target holds" panel ran inline, unchanged: check the client has
+    every method the plan needs (missing_capabilities), save every object's current TML
+    (snapshot_plan), validate the whole plan (dry_run_plan, forgiving only a 14544 that names
+    objects the plan itself removes), then write leaves first (apply_order) and stop at the first
+    write that fails or does not verify. Nothing is written unless all three checks pass.
+
+    `fetch_tml(id)` reads an object's current TML, `validate(edoc) -> (ok, message)` is a
+    VALIDATE_ONLY call, `write_snapshot(name, text) -> path` saves one file, and `report(line)`
+    receives the progress lines the page shows. Returns {"status": "refused" | "stopped" |
+    "applied", "reason", "problems", "results": {id: detail}, "applied": int, "snapshot_dir"}.
+    """
+    import os
+    acts = list(actions or [])
+    out = {"status": "refused", "reason": "", "problems": [], "results": {}, "applied": 0,
+           "snapshot_dir": None}
+    if not acts:
+        out.update(status="applied", reason="nothing to change on the target")
+        return out
+    miss = missing_capabilities(acts, client)
+    if miss:
+        out["reason"] = ("Stopped before changing anything: this session is running an "
+                         "out-of-date client, missing " + ", ".join(f"`{m}`" for m in miss)
+                         + ". Restart the app (the client is cached for the life of the "
+                           "process) and try again.")
+        return out
+    try:
+        report("Saving each object's current TML…")
+        paths = snapshot_plan(acts, fetch_tml, write_snapshot)
+    except Exception as e:
+        out["reason"] = f"Stopped before changing anything: {e}"
+        return out
+    snap_dir = os.path.dirname(str(paths[0])) if paths else None
+    out["snapshot_dir"] = snap_dir
+    report(f"✓ saved {len(paths)} file(s) to `{snap_dir}`")
+    report("Validating the whole plan against the target…")
+    problems = dry_run_plan(acts, validate, planned_names(acts))
+    for p in problems:
+        report(f"✗ {p.get('name') or p['id']}: {p['error']}")
+    if problems:
+        out.update(problems=problems,
+                   reason="The plan does not validate, so nothing was changed on the target.")
+        return out
+    report("✓ the whole plan validates")
+    for a in apply_order(acts):
+        name = a.get("name") or a["id"]
+        try:
+            if a["action"] == "delete":
+                ok, _, detail = client.delete_metadata_verified(a["type"], a["id"])
+            else:
+                ok, detail = client.apply_tml_verified(a["id"], a["new_edoc"],
+                                                       **(a.get("verify") or {}))
+        except Exception as e:
+            ok, detail = False, str(e)
+        out["results"][a["id"]] = detail or ("ok" if ok else "failed")
+        report(("✓ " if ok else "✗ ") + f"{name}: {out['results'][a['id']]}")
+        if not ok:
+            report("Stopping here. What was already applied stays applied — re-import the TML "
+                   f"in `{snap_dir}` to put it back.")
+            out.update(status="stopped",
+                       reason=(f"Applied {out['applied']} of {len(acts)}, then {name} failed: "
+                               f"{out['results'][a['id']]}. What was applied stays applied; "
+                               f"the TML saved in `{snap_dir}` puts it back."))
+            return out
+        out["applied"] += 1
+    out.update(status="applied", reason=f"Applied {out['applied']} of {len(acts)}")
+    return out
+
+
+def plan_signature(actions):
+    """A short, order-free fingerprint of what a plan changes, so a confirmation typed for one
+    plan is not carried over to a different one."""
+    import hashlib
+    key = sorted((str(a.get("id")), str(a.get("action"))) for a in (actions or []))
+    return hashlib.sha1(repr(key).encode()).hexdigest()[:10]
+
+
+def join_key_signature(actions):
+    """Fingerprint of the join keys a plan removes; empty when it removes none. Changes only when
+    those joins change, so ticking an unrelated root keeps the acknowledgement."""
+    import hashlib
+    key = sorted((str(a.get("id")),
+                  sorted((j.get("from", ""), j.get("with", ""), j.get("on", ""))
+                         for j in (a["join_key"].get("joins") or [])))
+                 for a in (actions or []) if a.get("join_key"))
+    return hashlib.sha1(repr(key).encode()).hexdigest()[:10] if key else ""

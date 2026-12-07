@@ -703,3 +703,151 @@ def test_a_delete_that_did_not_happen_is_reported_with_its_reason():
     assert res["b2"].startswith("still there")
     assert "timed out" in res["c3"]
     assert seen == [("a1", True), ("b2", False), ("c3", False)]
+
+
+# ── run_plan: the clean-up's whole gate sequence in one place (combined apply, task 1) ─────────
+# The panel ran these gates inline in app.py, where no test could reach them. run_plan holds the
+# same sequence so the single action and the single-pass Apply share one copy of it.
+
+_ERR_14544 = ("Deleted columns have dependents.<br/>- <b>gender</b></br><ul>"
+              "<li>{}</li></ul><br/>")
+
+
+class _Client(_CurrentClient):
+    """Records every write; `fail` names the ids whose write fails, `unverified` the deletes that
+    answer 204 but are still there."""
+    def __init__(self, fail=(), unverified=()):
+        self.calls, self.fail, self.unverified = [], set(fail), set(unverified)
+
+    def delete_metadata_verified(self, mtype, oid):
+        self.calls.append(("delete", oid))
+        if oid in self.fail:
+            raise RuntimeError("HTTP 500")
+        if oid in self.unverified:
+            return False, 204, "still on the target after delete"
+        return True, 204, "deleted"
+
+    def apply_tml_verified(self, oid, edoc, **_k):
+        self.calls.append(("apply", oid))
+        if oid in self.fail:
+            return False, "the target rejected it"
+        return True, "applied and verified on the target"
+
+
+def _plan():
+    # Walk order: model first, then what hangs off it. apply_order reverses it.
+    return [{"id": "m", "name": "Other Model", "type": "LOGICAL_TABLE", "action": "strip_columns",
+             "new_edoc": "model-tml"},
+            {"id": "lb", "name": "Their Board", "type": "LIVEBOARD", "action": "remove_tiles",
+             "new_edoc": "board-tml"},
+            {"id": "a1", "name": "Their Answer", "type": "ANSWER", "action": "delete"}]
+
+
+def _run(actions, client, validate=lambda e: (True, ""), fetch=lambda i: f"tml-{i}",
+         snap_fail=False, tmp=None):
+    from services.target_cascade import run_plan
+    lines, snaps = [], []
+
+    def _write(name, text):
+        if snap_fail:
+            raise OSError("disk full")
+        snaps.append(name)
+        return f"/snap/dir/{name}"
+    out = run_plan(actions, client, fetch, validate, _write, lines.append)
+    return out, lines, snaps
+
+
+def test_run_plan_applies_leaves_first_after_snapshots_and_a_clean_dry_run():
+    cl = _Client()
+    out, lines, snaps = _run(_plan(), cl)
+    assert out["status"] == "applied" and out["applied"] == 3
+    assert cl.calls == [("delete", "a1"), ("apply", "lb"), ("apply", "m")]
+    assert len(snaps) == 3 and out["snapshot_dir"] == "/snap/dir"
+    assert set(out["results"]) == {"a1", "lb", "m"}
+    assert any("saved 3 file(s)" in ln for ln in lines)
+    assert any("the whole plan validates" in ln for ln in lines)
+
+
+def test_run_plan_refuses_a_stale_client_before_any_snapshot_or_write():
+    cl = _OldClient()
+    cl.calls = []
+    out, _, snaps = _run(_plan(), cl)
+    assert out["status"] == "refused" and "apply_tml_verified" in out["reason"]
+    assert snaps == [] and out["applied"] == 0 and out["results"] == {}
+
+
+def test_run_plan_refuses_when_any_snapshot_cannot_be_taken():
+    cl = _Client()
+    out, _, _ = _run(_plan(), cl, fetch=lambda i: None if i == "lb" else f"tml-{i}")
+    assert out["status"] == "refused" and "nothing has been changed" in out["reason"]
+    assert cl.calls == []
+    out, _, _ = _run(_plan(), _Client(), snap_fail=True)
+    assert out["status"] == "refused" and "disk full" in out["reason"]
+
+
+def test_run_plan_refuses_when_the_dry_run_finds_a_real_problem():
+    cl = _Client()
+    out, lines, _ = _run(_plan(), cl,
+                         validate=lambda e: (False, "DataType mismatch") if e == "board-tml"
+                         else (True, ""))
+    assert out["status"] == "refused" and cl.calls == []
+    assert [p["id"] for p in out["problems"]] == ["lb"]
+    assert any("Their Board" in ln and "DataType mismatch" in ln for ln in lines)
+
+
+def test_run_plan_forgives_a_14544_that_names_only_planned_objects():
+    cl = _Client()
+    out, _, _ = _run(_plan(), cl, validate=lambda e: (False, _ERR_14544.format("Their Answer "))
+                     if e == "model-tml" else (True, ""))
+    assert out["status"] == "applied"
+    out, _, _ = _run(_plan(), _Client(), validate=lambda e: (
+        False, _ERR_14544.format("Somebody Elses Board")) if e == "model-tml" else (True, ""))
+    assert out["status"] == "refused"
+
+
+def test_run_plan_stops_at_the_first_failed_write():
+    cl = _Client(fail={"lb"})
+    out, lines, _ = _run(_plan(), cl)
+    assert out["status"] == "stopped" and out["applied"] == 1
+    assert cl.calls == [("delete", "a1"), ("apply", "lb")], "the model is never written"
+    assert "m" not in out["results"] and out["results"]["lb"] == "the target rejected it"
+    assert "/snap/dir" in out["reason"] and any("Stopping here" in ln for ln in lines)
+
+
+def test_run_plan_counts_a_delete_that_did_not_take_as_a_failure():
+    cl = _Client(unverified={"a1"})
+    out, _, _ = _run(_plan(), cl)
+    assert out["status"] == "stopped" and out["applied"] == 0
+    assert cl.calls == [("delete", "a1")]
+    assert out["results"]["a1"] == "still on the target after delete"
+
+
+def test_run_plan_with_nothing_to_do_changes_nothing():
+    cl = _Client()
+    out, _, snaps = _run([], cl)
+    assert out["status"] == "applied" and out["applied"] == 0 and cl.calls == [] and snaps == []
+
+
+def test_the_plan_signature_follows_the_plan_not_the_order_it_was_ticked_in():
+    from services.target_cascade import plan_signature
+    p = _plan()
+    assert plan_signature(p) == plan_signature(list(reversed(p)))
+    assert plan_signature(p) != plan_signature(p[:2])
+    assert plan_signature(p) != plan_signature(p + [{"id": "x", "action": "delete"}])
+    assert len(plan_signature(p)) == 10
+
+
+def test_the_join_key_signature_changes_only_with_the_join_keys():
+    from services.target_cascade import join_key_signature
+    jk = {"joins": [{"from": "dim", "with": "fact", "on": "[dim::k] = [fact::k]"}],
+          "tables": ["dim"], "cut_off": ["dim"], "lost_columns": []}
+    p = _plan()
+    p[0]["join_key"] = jk
+    base = join_key_signature(p)
+    assert base == join_key_signature(list(reversed(p)))
+    assert base == join_key_signature(p + [{"id": "x", "action": "delete"}]), \
+        "a root with no join key does not reset the acknowledgement"
+    q = _plan()
+    q[0]["join_key"] = {**jk, "joins": jk["joins"] + [{"from": "d2", "with": "fact", "on": "x"}]}
+    assert join_key_signature(q) != base
+    assert join_key_signature(_plan()) == ""
