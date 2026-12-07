@@ -477,6 +477,79 @@ def finding_key(f):
     return (k, obj, (f.get("error") or "")[:200])
 
 
+def joined_tables(node) -> set:
+    """Lowercased names of the tables in a model that at least one join touches, from either end.
+
+    A join can be declared on either table, and it names its other end by that entry's alias when
+    it has one. ThoughtSpot exports both shapes (verified on ps-internal 2026-12-07): GSK's Source
+    Of Business declares its joins on the aliases, and a model whose fact declares them names the
+    aliases in `with` ("jk_franchise (east)"), so a table is looked up by alias as well as name.
+    A table counts as joined when ANY of its entries is, since pruning works on the whole table
+    and would take a still-joined alias with it."""
+    mts = node.get("model_tables") or []
+    by_id = {}
+    for mt in mts:
+        nm = (mt.get("name") or "").lower()
+        by_id[nm] = by_id.get(nm) or nm
+        if mt.get("alias"):
+            by_id[mt["alias"].lower()] = nm
+    out = set()
+    for mt in mts:
+        joins = mt.get("joins") or []
+        if joins:
+            out.add((mt.get("name") or "").lower())
+        for j in joins:
+            w = (j.get("with") or "").lower()
+            out.add(by_id.get(w, w))
+    return out
+
+
+def cut_off_by_drops(source_items, items) -> set:
+    """Lowercased names of the tables that a join touches in the source's version of a model but
+    no longer touches in the promoted version: what this run's drops really cut off. A table that
+    was never joined in the source, or a model with no source version, is not counted."""
+    def _joined(its):
+        out = {}
+        for it in its or []:
+            try:
+                doc = _parse_edoc(it)
+            except Exception:
+                continue
+            for key in ("model", "worksheet"):
+                node = doc.get(key)
+                if node and len(node.get("model_tables") or []) > 1:
+                    out[(node.get("name") or "").lower()] = (
+                        joined_tables(node),
+                        {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []})
+        return out
+    before, after = _joined(source_items), _joined(items)
+    cut = set()
+    for model, (now, present) in after.items():
+        if model in before:
+            cut |= {t for t in before[model][0] if t in present and t not in now}
+    return cut
+
+
+def confirmed_table_drops(source_items, items, drops, rounds=6) -> dict:
+    """The tables that `drops` really leave unusable in `items`, as {lowercased name: finding}
+    (kind 'drop_table', reason 'empty' or 'disconnected'): emptied (no columns left) or cut off
+    (joined in the source's version of the model, joined no more). Runs the drops and the prunes
+    they force on a copy until nothing new turns up, so a table that only an emptied table joined
+    is caught too. A table flagged for any other reason is not included."""
+    sim = drop_columns(items, set(drops))[0] if drops else items
+    out = {}
+    for _ in range(rounds):
+        cut = cut_off_by_drops(source_items, sim)
+        new = {f["table"].lower(): f for f in table_cleanup_findings(sim)
+               if (f["reason"] == "empty" or f["table"].lower() in cut)
+               and f["table"].lower() not in out}
+        if not new:
+            break
+        out.update(new)
+        sim, _ = prune_tables_whole(sim, {f["table"] for f in new.values()})
+    return out
+
+
 def table_cleanup_findings(items):
     """Tables that must be pruned WHOLE after column drops — the platform reports these only as
     opaque failures the reviewer can't act on, so detect them statically:
@@ -510,13 +583,7 @@ def table_cleanup_findings(items):
             mts = node.get("model_tables") or []
             if len(mts) <= 1:
                 continue   # single-table model — nothing to disconnect
-            has_out, targets = set(), set()
-            for mt in mts:
-                if mt.get("joins"):
-                    has_out.add((mt.get("name") or "").lower())
-                for j in mt.get("joins", []) or []:
-                    targets.add((j.get("with") or "").lower())
-            connected = has_out | targets
+            connected = joined_tables(node)
             for mt in mts:
                 nm = mt.get("name") or ""
                 if nm and nm.lower() not in connected:

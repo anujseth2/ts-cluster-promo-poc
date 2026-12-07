@@ -10,7 +10,7 @@ def test_missing_file_reads_as_no_choices(tmp_path):
 
 def test_save_and_load_round_trip_per_team(tmp_path):
     p = tmp_path / "choices.json"
-    a = {"drop_columns": ["t::legacy_code"], "prune_tables": ["old_t"],
+    a = {"drop_columns": ["t::legacy_code"],
          "realign_types": {"t::amount": "VARCHAR"}, "recase_source": {"t::cid": "CID"},
          "recase_target": {"t::Region": "REGION"}}
     tc.save(p, "A", a)
@@ -37,7 +37,7 @@ def test_describe_says_what_will_be_applied():
                          "recase_target": {"t::Region": "REGION"}})
     assert lines == ["Drop `t.legacy_code`", "Realign `t.amount` to VARCHAR",
                      "Recase `t.Region` to `REGION` (target casing)"]
-    assert tc.is_empty(tc.empty()) and not tc.is_empty({"prune_tables": ["x"]})
+    assert tc.is_empty(tc.empty()) and not tc.is_empty({"drop_columns": ["t::x"]})
 
 
 def test_a_target_realignment_is_recognised_whatever_the_case():
@@ -52,3 +52,13 @@ def test_a_target_recase_counts_only_while_the_column_carries_it():
     assert tc.recased_for_target(ch, "pt_region_sales", "REGION")
     assert not tc.recased_for_target(ch, "pt_region_sales", "Region")
     assert not tc.recased_for_target({}, "pt_region_sales", "REGION")
+
+
+def test_a_pruned_table_is_never_remembered_even_from_an_older_file(tmp_path):
+    p = tmp_path / "choices.json"
+    p.write_text(json.dumps({"A": {"drop_columns": ["t::k"], "prune_tables": ["jk_franchise"]}}))
+    ch = tc.load(p, "A")
+    assert "prune_tables" not in ch and ch["drop_columns"] == ["t::k"]
+    assert not any("jk_franchise" in ln for ln in tc.describe(ch))
+    tc.save(p, "A", {**ch, "prune_tables": ["jk_franchise"]})
+    assert "prune_tables" not in json.loads(p.read_text())["A"]

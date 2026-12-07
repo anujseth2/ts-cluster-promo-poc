@@ -28,6 +28,7 @@ from services.import_diagnostics import (
     drop_vizzes, table_drop_preview, drop_tables, warehouse_missing_findings, friendly_error,
     set_aside_warehouse_missing,
     column_drop_cascade, finding_key, dangling_reference_findings, table_cleanup_findings,
+    confirmed_table_drops,
     realign_column_types, warehouse_type_to_ts, warehouse_type_findings, type_family, type_class,
     recase_columns, model_tables_without_columns, prune_tables_whole, prune_stale_realignments,
     restore_unneeded_type_changes, promotion_plan, scan_names_for_drops,
@@ -643,7 +644,6 @@ def _choices_snapshot() -> dict:
         if _v:
             rec_src[_sk] = _v
     return {"drop_columns": sorted(st.session_state.get("skip_columns") or set()),
-            "prune_tables": sorted(st.session_state.get("prune_tables") or set()),
             "realign_types": dict(st.session_state.get("realign_types") or {}),
             "recase_source": rec_src,
             "recase_target": dict(st.session_state.get("recase_target_approved") or {})}
@@ -656,7 +656,6 @@ def _load_team_choices(team: str) -> None:
     ch = team_choices.load(CHOICES_FILE, team)
     st.session_state.skip_columns = set(ch["drop_columns"])
     st.session_state.dropped_col_names = set(ch["drop_columns"])
-    st.session_state.prune_tables = set(ch["prune_tables"])
     st.session_state.realign_types = dict(ch["realign_types"])
     st.session_state.recase_target_approved = dict(ch["recase_target"])
     st.session_state.recase_approved = set(ch["recase_source"])
@@ -726,7 +725,6 @@ def _put_back(key: str) -> None:
     rem = st.session_state.get("_choices_remembered")
     if rem:
         rem["drop_columns"] = [x for x in rem.get("drop_columns") or [] if x.strip().lower() != k]
-        rem["prune_tables"] = [t for t in rem.get("prune_tables") or [] if t.strip().lower() not in cut]
     st.session_state._conn_dirty = True   # rebuild from source without it
 
 
@@ -1384,6 +1382,7 @@ def _prepare_bundle():
             # Skip individual columns the user chose to leave out (persisted across re-exports).
             skip_cols = st.session_state.get("skip_columns", set())
             if skip_cols:
+                _before_skip = transformed_items
                 transformed_items, _man = drop_columns(transformed_items, skip_cols)
                 _record_drop(_man)
                 st.session_state.setdefault("dropped_col_names", set()).update(skip_cols)
@@ -1391,7 +1390,11 @@ def _prepare_bundle():
                 # the model goes with them. Derived here from the drops themselves, so a remembered
                 # drop rebuilds with its prunes even when the stored prune list was reset (step 1
                 # clears it on a selection change), instead of leaving a disconnected table behind.
-                _cut = {f["table"] for f in table_cleanup_findings(transformed_items)}
+                # Only what these drops really empty or cut off (D7), by the rule the "Tables to
+                # drop whole" panel ticks by; anything else flagged is left for the operator there.
+                _cut = {f["table"] for f in confirmed_table_drops(
+                    st.session_state.get("_source_raw_items") or [], _before_skip,
+                    skip_cols).values()}
                 if _cut:
                     transformed_items, _ = prune_tables_whole(transformed_items, _cut)
                     st.session_state.setdefault("prune_tables", set()).update(_cut)
@@ -4839,8 +4842,53 @@ elif step == 3:
                                    value=True, key=f"dropdang_{f.get('object','')}_{_nm}"):
                         dang_drop.add(_nm)
 
+            def _planned_resolutions(fml_drop, dang_drop):
+                """(column drops, type realigns, recasings) as ticked on this page right now: what
+                "Apply all resolutions" will do. Used by the apply itself and, before it, by
+                "Tables to drop whole" to see what those drops really cut off."""
+                _all_drop = set(fml_drop) | set(dang_drop)   # invalid-formula cols + dangling refs (by name)
+                # Missing-column ticks live in the data_editor's persistent selection (already scoped
+                # obj::col), so fold the whole set in.
+                _all_drop |= set(st.session_state.get("wh_drop_selected", set()))
+                # Source-absent columns approved in the source-warehouse check drop here too.
+                _all_drop |= set(st.session_state.get("src_drop_selected", set()))
+                _all_drop |= set(st.session_state.get("src_type_drop_selected", set()))
+                # Type-mismatch drops now live in the table's persistent selection (already scoped
+                # table::col), replacing the old per-row droptm_ checkboxes.
+                _all_drop |= set(st.session_state.get("tm_drop_selected", set()))
+                # Type-mismatch REALIGNS (set the TML type, don't drop) — applied first; a realigned
+                # column is never also dropped.
+                _all_realign = {k: st.session_state.get("_tm_realign_to", {}).get(k)
+                                for k in st.session_state.get("tm_realign_selected", set())
+                                if st.session_state.get("_tm_realign_to", {}).get(k)}
+                _all_drop -= set(_all_realign)
+                # Target-casing choices: recase to the target's casing, or drop.
+                _tc_to_all = st.session_state.get("_tc_case_to", {}) or {}
+                _all_recase = {k: _tc_to_all[k] for k in st.session_state.get("tc_recase_selected", set())
+                               if k in _tc_to_all}
+                _all_drop |= {k for k in st.session_state.get("tc_drop_selected", set())
+                              if k not in _all_recase}
+                return _all_drop, _all_realign, _all_recase
+
             # ── whole tables to prune: emptied (0 columns) or disconnected (join key dropped) ──
+            # Found on validation's throwaway copy, which drops every column it can. Ticked only
+            # when the drops ticked on this page right now really empty the table or cut it off
+            # from a model it is joined in on the source (GSK decision D7, 2026-11-26), so a
+            # table that stays connected, say because a column is realigned instead, is never
+            # dropped by default.
+            # Validation's copy sets a missing column aside before it validates and prunes what
+            # that cuts off without reporting it, so the tables a ticked drop cuts off are listed
+            # here too. Otherwise applying a join-key drop left the table behind and the next
+            # validation failed with ThoughtSpot's unnamed "Schema validation failed".
             tbl_drop = set()
+            _planned = _planned_resolutions(fml_drop, dang_drop)[0]
+            _really = (confirmed_table_drops(st.session_state.get("_source_raw_items") or [],
+                                             st.session_state.get("transformed_items") or [],
+                                             _planned)
+                       if (drop_table_find or _planned) else {})
+            _seen_tbl = {(f.get("table") or "").strip().lower() for f in drop_table_find}
+            drop_table_find = list(drop_table_find) + [f for k, f in _really.items()
+                                                       if k not in _seen_tbl]
             if drop_table_find:
                 st.markdown("#### Tables to drop whole (unusable after column drops)")
                 st.caption("Detected by the tool — the platform reports these only as “0 columns” "
@@ -4850,10 +4898,16 @@ elif step == 3:
                 for f in sorted(drop_table_find, key=lambda x: x.get("table", "")):
                     _tn = f.get("table", "?")
                     _rz = "empty — 0 columns left" if f.get("reason") == "empty" else "disconnected — join key dropped"
-                    if st.checkbox(f"Drop table  `{_tn}`  ·  _{_rz}_", value=True,
-                                   key=f"droptbl_{_tn}"):
+                    _sure = _tn.strip().lower() in _really
+                    # The key carries the verdict, so the default follows when the drops change.
+                    if st.checkbox(f"Drop table  `{_tn}`  ·  _{_rz}_", value=_sure,
+                                   key=f"droptbl_{_tn}_{int(_sure)}"):
                         tbl_drop.add(_tn)
-                    if f.get("reason") == "disconnected":
+                    if not _sure:
+                        st.caption("   ↳ Not ticked: the drops ticked on this page don't empty this "
+                                   "table or cut it off, so it may still be in use. Tick it only "
+                                   "if you have checked the model.")
+                    elif f.get("reason") == "disconnected":
                         st.caption(f"   ↳ keep it instead by restoring its join-key column in the target warehouse")
 
             # ── join cascade: a model join lost the column/table it referenced (downstream) ──
@@ -5098,28 +5152,7 @@ elif step == 3:
 
             # ── single "Apply all" — only after discovery produced the complete set ──
             if _discovered:
-                _all_drop = set(fml_drop) | set(dang_drop)   # invalid-formula cols + dangling refs (by name)
-                # Missing-column ticks live in the data_editor's persistent selection (already scoped
-                # obj::col), so fold the whole set in.
-                _all_drop |= set(st.session_state.get("wh_drop_selected", set()))
-                # Source-absent columns approved in the source-warehouse check drop here too.
-                _all_drop |= set(st.session_state.get("src_drop_selected", set()))
-                _all_drop |= set(st.session_state.get("src_type_drop_selected", set()))
-                # Type-mismatch drops now live in the table's persistent selection (already scoped
-                # table::col), replacing the old per-row droptm_ checkboxes.
-                _all_drop |= set(st.session_state.get("tm_drop_selected", set()))
-                # Type-mismatch REALIGNS (set the TML type, don't drop) — applied first; a realigned
-                # column is never also dropped.
-                _all_realign = {k: st.session_state.get("_tm_realign_to", {}).get(k)
-                                for k in st.session_state.get("tm_realign_selected", set())
-                                if st.session_state.get("_tm_realign_to", {}).get(k)}
-                _all_drop -= set(_all_realign)
-                # Target-casing choices: recase to the target's casing, or drop.
-                _tc_to_all = st.session_state.get("_tc_case_to", {}) or {}
-                _all_recase = {k: _tc_to_all[k] for k in st.session_state.get("tc_recase_selected", set())
-                               if k in _tc_to_all}
-                _all_drop |= {k for k in st.session_state.get("tc_drop_selected", set())
-                              if k not in _all_recase}
+                _all_drop, _all_realign, _all_recase = _planned_resolutions(fml_drop, dang_drop)
                 _tbl_now = set(tbl_drop)   # whole tables to prune (empty / disconnected)
                 st.divider()
                 _lbl_tbl = f" + {len(_tbl_now)} table(s)" if _tbl_now else ""

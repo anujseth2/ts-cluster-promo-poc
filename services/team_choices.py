@@ -1,9 +1,13 @@
 """What a team decided in earlier runs, so a repeat run of the same content doesn't ask again.
 
-Per team: columns dropped, tables pruned, column types realigned, and columns recased (to the
-source's casing on Source Audit, or the target's on TML Validation). Every entry is scoped to a
-table and column ("table::col", lowercase table), so it only takes effect where that same column
-turns up again. Kept in a local, gitignored JSON file next to the team config.
+Per team: columns dropped, column types realigned, and columns recased (to the source's casing on
+Source Audit, or the target's on TML Validation). Every entry is scoped to a table and column
+("table::col", lowercase table), so it only takes effect where that same column turns up again.
+Kept in a local, gitignored JSON file next to the team config.
+
+Pruned tables are not remembered (GSK decision D7, 2026-11-26). A prune follows from the drops,
+and a rebuild derives it again from the remembered drops, so storing it only risked pruning a
+table that a later run no longer cuts off. A "prune_tables" entry in an older file is ignored.
 """
 import json
 import os
@@ -11,15 +15,13 @@ from pathlib import Path
 
 
 def empty() -> dict:
-    return {"drop_columns": [], "prune_tables": [], "realign_types": {},
-            "recase_source": {}, "recase_target": {}}
+    return {"drop_columns": [], "realign_types": {}, "recase_source": {}, "recase_target": {}}
 
 
 def _normalise(rec) -> dict:
     rec = rec or {}
     out = empty()
     out["drop_columns"] = sorted({str(x) for x in rec.get("drop_columns") or [] if x})
-    out["prune_tables"] = sorted({str(x) for x in rec.get("prune_tables") or [] if x})
     for key in ("realign_types", "recase_source", "recase_target"):
         out[key] = {str(k): str(v) for k, v in sorted((rec.get(key) or {}).items()) if k and v}
     return out
@@ -86,7 +88,6 @@ def describe(choices: dict) -> list:
     """One plain line per remembered choice, for showing what will be applied."""
     c = _normalise(choices)
     lines = [f"Drop `{x.replace('::', '.')}`" for x in c["drop_columns"]]
-    lines += [f"Leave table `{x}` out" for x in c["prune_tables"]]
     lines += [f"Realign `{k.replace('::', '.')}` to {v}" for k, v in c["realign_types"].items()]
     lines += [f"Recase `{k.replace('::', '.')}` to `{v}` (source casing)"
               for k, v in c["recase_source"].items()]
