@@ -851,3 +851,71 @@ def test_the_join_key_signature_changes_only_with_the_join_keys():
     q[0]["join_key"] = {**jk, "joins": jk["joins"] + [{"from": "d2", "with": "fact", "on": "x"}]}
     assert join_key_signature(q) != base
     assert join_key_signature(_plan()) == ""
+
+
+# ── A target model that uses the column only in a join (D6 live run, ps-internal 2026-12-08) ──
+# "JK D6 Target Model" joined jk_sales_d6 to jk_customers on customerID and surfaced neither
+# column, so the walk found no reference, ThoughtSpot still named it as blocking, and the page
+# said the two disagreed instead of planning the join's removal.
+
+def _join_only(fact="jk_sales_d6", fact_alias=None):
+    ref = fact_alias or fact
+    return json.dumps({"model": {"name": "JK D6 Target Model", "model_tables": [
+        dict({"name": fact, "joins": [
+            {"with": "jk_customers", "on": f"[{ref}::customerID] = [jk_customers::customerID]",
+             "type": "INNER", "cardinality": "MANY_TO_ONE"}]},
+             **({"alias": fact_alias} if fact_alias else {})),
+        {"name": "jk_customers"}],
+        "columns": [{"name": "Total Price", "column_id": f"{ref}::totalPrice"},
+                    {"name": "Customer State", "column_id": "jk_customers::state"}]}})
+
+
+def test_a_model_using_the_column_only_in_a_join_is_planned_and_keeps_its_fact():
+    tml = {"m": _join_only(), "a": _answer("By state", "Customer State")}
+    deps = {"m": [{"id": "a", "name": "By state", "type": "QUESTION_ANSWER_BOOK"}]}
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
+        {"customerid"}, tml.get, lambda i: deps.get(i, []),
+        qualified={"jk_sales_d6::customerID"})
+    assert blocked == []
+    by = {a["id"]: a for a in actions}
+    assert by["m"]["action"] == "strip_columns"
+    jk = by["m"]["join_key"]
+    assert jk["tables"] == ["jk_customers"], "the fact stays; the dim it joined is cut off"
+    assert jk["lost_columns"] == ["Customer State"]
+    model = json.loads(by["m"]["new_edoc"])["model"]
+    assert [t["name"] for t in model["model_tables"]] == ["jk_sales_d6"]
+    assert [c["name"] for c in model["columns"]] == ["Total Price"]
+    assert by["a"]["action"] == "delete", "an answer on the lost dim column goes too"
+
+
+def test_a_join_written_with_an_alias_is_matched_to_its_table():
+    tml = {"m": _join_only(fact="jk_sales_d6", fact_alias="Sales")}
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
+        {"customerid"}, tml.get, lambda i: [], qualified={"jk_sales_d6::customerID"})
+    assert blocked == [] and actions[0]["join_key"]["tables"] == ["jk_customers"]
+    assert actions[0]["removed"] == ["Sales::customerID"], "scoped as the join writes it"
+
+
+def test_a_bare_column_name_never_plans_a_join():
+    """Only ThoughtSpot's table-qualified statement may take a join out: the same bare name on
+    another table is a different column (GSK 2026-10-09)."""
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
+        {"customerid"}, {"m": _join_only()}.get, lambda i: [], qualified=set())
+    assert actions == [] and blocked == []
+
+
+def test_without_cardinality_a_join_only_column_whose_table_is_cut_off_is_still_refused():
+    """No direction in the joins, so nothing says which table is the fact: both ends lose their
+    only join, the column's own table included, and the guard refuses as before."""
+    doc = json.loads(_join_only())
+    for mt in doc["model"]["model_tables"]:
+        for j in mt.get("joins") or []:
+            j.pop("cardinality")
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
+        {"customerid"}, {"m": json.dumps(doc)}.get, lambda i: [],
+        qualified={"jk_sales_d6::customerID"})
+    assert actions == [] and blocked and "cut that table off" in blocked[0]["reason"]

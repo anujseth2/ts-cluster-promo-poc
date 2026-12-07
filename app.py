@@ -4245,6 +4245,16 @@ elif step == 3:
                                      ((st.session_state.get("dropped_col_names") or set())
                                       | (st.session_state.get("dropped_cascade_names") or set()))
                                      if "::" in str(x)}
+                            # On a first dry run a blocked column is only found missing, not
+                            # dropped yet, so nothing above qualifies it, and a target model that
+                            # uses it only in a join would go unplanned and be reported as a
+                            # disagreement. The 14544 names the column but not its table
+                            # (ThoughtSpot returns the failed table file as "unknown"), so pair it
+                            # with the promoted table this validation flagged it on.
+                            _qual |= {f"{_t}::{_c}" for _c in _col_deps
+                                      for _t, _cs in _flagged_by_tbl.items()
+                                      if _c and _t and any((_x or "").strip().lower()
+                                                          == _c.strip().lower() for _x in _cs)}
                             _roots, _nodes, _cblk, _disp = plan_tree(
                                 _cands, _blk_scan_names, _c_tml, _c_deps,
                                 skip_names=_promo_names_b, qualified=_qual)

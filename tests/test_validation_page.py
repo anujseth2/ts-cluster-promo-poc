@@ -374,3 +374,37 @@ def test_the_target_plan_sequence_has_one_home():
     src = (REPO / "app.py").read_text()
     for name in ("snapshot_plan(", "dry_run_plan(", "apply_order(", "missing_capabilities("):
         assert name not in src, f"app.py calls {name} itself; run_plan owns the sequence"
+
+
+# ── found in the live run: a join-only use of a column not yet dropped ──────────────────────
+
+def test_a_target_model_using_the_column_only_in_a_join_is_planned_before_the_drop_is_applied(
+        tmp_path, monkeypatch):
+    """First dry run of a promotion: the target warehouse lacks the column, so it is found missing
+    and ticked, not yet dropped from the bundle, and a target model uses it only in a join. The
+    14544 names the table and the column, which is enough to plan that model's join removal."""
+    import json
+    from services.import_diagnostics import classify_import_errors
+    from validation_page import ERR_WEEK, OTHER_MODEL, _bundle, dry_run_state
+    s = dry_run_state()
+    s["transformed_items"] = _bundle(with_region=True)
+    for k in ("dropped_col_names", "skip_columns", "dropped_cascade_names"):
+        s.pop(k)
+    # As ThoughtSpot really answers (ps-internal 2026-12-08): the failed table file comes back
+    # named "unknown", so the 14544 names the column but not its table. The dry run's own
+    # missing-column finding is what ties the column to the table.
+    rows = [{"name": "unknown", "type": "LOGICAL_TABLE", "status": "ERROR", "error": ERR_14544},
+            {"name": "unknown", "type": "LOGICAL_TABLE", "status": "ERROR",
+             "error": ERR_WEEK.replace("week", "region")},
+            {"name": "unknown", "type": "LOGICAL_TABLE", "status": "ERROR", "error": ERR_WEEK}]
+    s["validation_errors"] = rows
+    s["discovered_findings"] = classify_import_errors(rows)
+    s["wh_drop_selected"] = {"fact_sales::region"}
+    p = Page(tmp_path, monkeypatch, state=s)
+    om = json.loads(OTHER_MODEL)
+    om["model"]["columns"] = [c for c in om["model"]["columns"] if c["name"] != "Region"]
+    p.target.objects["om"]["tml"] = json.dumps(om)
+    p.run()
+    node = (p.state("_casc_nodes") or {}).get("om") or {}
+    assert node.get("action") == "strip_columns" and node.get("join_key"), node
+    assert "disagree" not in p.texts()

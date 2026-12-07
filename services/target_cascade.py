@@ -21,6 +21,8 @@ not starting.
 IO is injected (fetch_tml, fetch_deps) so the walk is testable without a cluster.
 """
 
+import re
+
 from services.import_diagnostics import (
     _parse_edoc, classify_import_errors, dependents_using_columns, drop_columns, drop_tables,
     strip_vizzes_from_tml, table_cleanup_findings,
@@ -28,6 +30,8 @@ from services.import_diagnostics import (
 from services.joins import join_key_impact
 
 MODEL_KINDS = ("model", "worksheet")
+# A column reference in a join's ON clause: [table or alias::column].
+_JOIN_REF = re.compile(r"\[([^\[\]:]+)::([^\[\]]+)\]")
 
 
 def _model_columns(items):
@@ -210,6 +214,21 @@ def _walk(seeds, column_names, fetch_tml, fetch_deps, skip_ids=(), skip_names=()
                     hit = cid_l in want or nm.lower() in want
                 if hit:
                     scoped.add(cid or nm)
+            # A join can use the column with no model column surfacing it (D6 live run,
+            # ps-internal 2026-12-08: a target model joined on customerID and listed neither end).
+            # Table-qualified names only, matched through aliases, and scoped as the join writes
+            # the column, which is the form drop_columns removes the join by.
+            tbl_of = {}
+            for mt in node.get("model_tables") or []:
+                tn = (mt.get("name") or "").strip()
+                for k in {tn, (mt.get("alias") or "").strip()} - {""}:
+                    tbl_of[k.lower()] = tn.lower()
+            for mt in node.get("model_tables") or []:
+                for j in mt.get("joins") or []:
+                    for t, c in _JOIN_REF.findall(j.get("on") or ""):
+                        t, c = t.strip(), c.strip()
+                        if f"{tbl_of.get(t.lower(), t.lower())}::{c.lower()}" in qual:
+                            scoped.add(f"{t}::{c}")
             if not scoped:
                 no_ref.append({"id": oid, "name": obj.get("name"), "kind": "model"})
                 continue                      # this model does not surface the column
@@ -219,7 +238,10 @@ def _walk(seeds, column_names, fetch_tml, fetch_deps, skip_ids=(), skip_names=()
             # gone, so the edit prunes those tables too and the plan says exactly what goes; the
             # app asks for an explicit acknowledgement before applying it.
             jk = join_key_impact([{"edoc": edoc}], scoped)
-            cut = {f["table"] for f in table_cleanup_findings(new_items)}
+            # The model's own joins say which table is the fact (the many side), so the part that
+            # stays is the fact's and a dim that loses its only join is what is cut off. Without
+            # cardinality this is the old rule: a table no join touches is cut off.
+            cut = {f["table"] for f in table_cleanup_findings(new_items, [{"edoc": edoc}])}
             own = {(mt.get("name") or "").strip().lower()
                    for mt in (node.get("model_tables") or [])
                    if (mt.get("alias") or mt.get("name") or "").strip().lower()
