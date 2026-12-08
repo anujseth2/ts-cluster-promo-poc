@@ -106,16 +106,17 @@ def teams_path() -> Path:
     """
     if not TEAMS_LOCAL.exists():
         TEAMS_LOCAL.parent.mkdir(parents=True, exist_ok=True)
-        TEAMS_LOCAL.write_text(TEAMS_FILE.read_text() if TEAMS_FILE.exists() else "{}")
+        seed = TEAMS_FILE.read_text(encoding="utf-8") if TEAMS_FILE.exists() else "{}"
+        TEAMS_LOCAL.write_text(seed, encoding="utf-8")
     return TEAMS_LOCAL
 
 
 def load_teams() -> dict:
-    return json.loads(teams_path().read_text())
+    return json.loads(teams_path().read_text(encoding="utf-8"))
 
 
 def save_teams(teams: dict):
-    teams_path().write_text(json.dumps(teams, indent=2))
+    teams_path().write_text(json.dumps(teams, indent=2), encoding="utf-8")
 
 
 def get_env(key: str) -> str:
@@ -451,7 +452,7 @@ def _log_validate(files, results):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "validate_runs.jsonl", "a") as fh:
+        with open(logdir / "validate_runs.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -491,7 +492,7 @@ def _log_discovery_pass(passes, errs, found, drop_set, viz_set, man, removed):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "discovery.jsonl", "a") as fh:
+        with open(logdir / "discovery.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -518,7 +519,7 @@ def _log_target_delete(host, team, rows, results, snapshot=None):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "target_deletes.jsonl", "a") as fh:
+        with open(logdir / "target_deletes.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -564,7 +565,7 @@ def _log_apply_detail(tag, drop_set, man, pruned, items):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "apply_detail.jsonl", "a") as fh:
+        with open(logdir / "apply_detail.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
     except Exception:
         pass
@@ -786,7 +787,7 @@ def _run_target_plan(pt, write):
 
     def _write_snap(name, text):
         snapdir.mkdir(parents=True, exist_ok=True)
-        (snapdir / name).write_text(text)
+        (snapdir / name).write_text(text, encoding="utf-8")
         return str(snapdir / name)
 
     acts = pt["actions"]
@@ -5627,7 +5628,7 @@ elif step == 4:
 
                                     def _gwrite(_n, _t):
                                         _gsnap.mkdir(parents=True, exist_ok=True)
-                                        (_gsnap / _n).write_text(_t)
+                                        (_gsnap / _n).write_text(_t, encoding="utf-8")
                                         return str(_gsnap / _n)
 
                                     def _gtml(_i):
@@ -6406,7 +6407,8 @@ elif step == 5:
                     try:
                         import datetime as _dt
                         (Path(__file__).parent / "logs").mkdir(exist_ok=True)
-                        with open(Path(__file__).parent / "logs" / "target_shares.jsonl", "a") as _fh:
+                        with open(Path(__file__).parent / "logs" / "target_shares.jsonl", "a",
+                                  encoding="utf-8") as _fh:
                             _fh.write(json.dumps({
                                 "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                                 "host": _cluster_host("target"), "team": team_name,

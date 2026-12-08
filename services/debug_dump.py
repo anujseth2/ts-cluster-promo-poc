@@ -28,6 +28,7 @@ host/connection NAME (no credentials) — review before sharing outside a truste
 import io
 import json
 import os
+import shutil
 import zipfile
 
 from services.tml_transformer import items_to_files
@@ -116,7 +117,7 @@ def capture(items, client, out_root, timestamp, target_host="", target_connectio
     # ── write every TML file (self-contained bundle) ──
     for path, content in files.items():
         dest = os.path.join(run_dir, "files", path.replace("/", "__"))
-        with open(dest, "w") as fh:
+        with open(dest, "w", encoding="utf-8") as fh:
             fh.write(content)
 
     summary = {"files": len(files), "tables": len(tables), "models": len(models),
@@ -129,7 +130,8 @@ def capture(items, client, out_root, timestamp, target_host="", target_connectio
             src_files = items_to_files(source_items)
             os.makedirs(os.path.join(run_dir, "source"), exist_ok=True)
             for path, content in src_files.items():
-                with open(os.path.join(run_dir, "source", path.replace("/", "__")), "w") as fh:
+                with open(os.path.join(run_dir, "source", path.replace("/", "__")), "w",
+                          encoding="utf-8") as fh:
                     fh.write(content)
             summary["source_files"] = len(src_files)
         except Exception as e:
@@ -202,8 +204,7 @@ def capture(items, client, out_root, timestamp, target_host="", target_connectio
                  "discovery.jsonl", "apply_detail.jsonl", "target_deletes.jsonl"):
         if os.path.exists(cand):
             os.makedirs(os.path.join(run_dir, "logs"), exist_ok=True)
-            with open(cand) as src, open(os.path.join(run_dir, "logs", os.path.basename(cand)), "w") as dst:
-                dst.write(src.read())
+            shutil.copyfile(cand, os.path.join(run_dir, "logs", os.path.basename(cand)))
 
     zip_path = run_dir + ".zip"
     _zip_dir(run_dir, zip_path)
@@ -226,7 +227,7 @@ def _write(run_dir, name, obj):
 
 
 def _write_path(path, obj):
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         json.dump(obj, fh, indent=2, default=str)
 
 

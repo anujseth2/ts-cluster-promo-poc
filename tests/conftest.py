@@ -22,7 +22,7 @@ TML_DIR = REPO / "tml"
 
 
 def _load_tml(name):
-    return yaml.safe_load((TML_DIR / name).read_text())
+    return yaml.safe_load((TML_DIR / name).read_text(encoding="utf-8"))
 
 
 def _item(doc, name):

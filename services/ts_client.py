@@ -1275,7 +1275,7 @@ class TSClient:
                 path = _op.join(d, "import_raw.jsonl") if base.startswith("validate") else path
             import os
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a") as fh:
+            with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, default=str) + "\n")
         except Exception:
             pass

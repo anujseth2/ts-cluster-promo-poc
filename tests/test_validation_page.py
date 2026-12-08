@@ -236,6 +236,25 @@ def test_a_write_failing_partway_leaves_the_bundle_and_offers_no_stale_plan(tmp_
     assert p.button("next_3").disabled, "Next waits for Validate against target"
 
 
+def test_a_snapshot_keeps_non_ascii_tml_as_utf8(tmp_path, monkeypatch):
+    """The saved TML is the only way back, and a target object can hold any character. Saved
+    in the machine's default instead (cp1252 on Windows), ✓ and 東京 fail and stop the clean-up."""
+    from validation_page import dry_run_state
+    label = "Région ✓ 東京"
+    s = dry_run_state()
+    s["wh_drop_selected"] = {"fact_sales::week"}
+    p = Page(tmp_path, monkeypatch, state=s)
+    p.target.objects["om"]["tml"] = p.target.objects["om"]["tml"].replace("Region Label", label)
+    _tick(p.run(), "om")
+    _confirm(p)
+    _apply(p).click()
+    p.run()
+    assert ("apply", "om") in p.target.writes(), "the clean-up ran instead of stopping"
+    saved = [f.read_bytes().decode("utf-8") for f in (p.dir / "logs" / "snapshots").rglob("*")
+             if f.is_file()]
+    assert any(label in t for t in saved), "the snapshot holds the label as UTF-8"
+
+
 def test_a_target_still_catching_up_is_not_shown_as_passed(tmp_path, monkeypatch):
     p = _tick(_page(tmp_path, monkeypatch), "a1")
     lag = ERR_14544.replace("<li>Other Model</li>", "")
