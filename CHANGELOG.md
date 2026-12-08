@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.0.1 (unreleased)
+
+### Fixed
+- The TML saved before anything on the target is deleted is now always written as UTF-8. On
+  Windows it was written in the system's default encoding: a character that encoding lacks
+  (such as ✓ or 東) stopped the clean-up before anything was changed, and others (such as é)
+  were saved in a form other than UTF-8.
+- The team settings (`config/teams.local.json`, `config/choices.local.json`) and the logs are
+  read and written as UTF-8 on every machine, so a hand-edited name with an accent reads the
+  same on Windows as on a Mac.
+- A test now fails if any file the app opens does not name its encoding.
+
+Upgrade as for v1.0.0. The line under the title should then read `v1.0.1 · main · ...`.
+
 ## v1.0.0 (2026-12-08)
 
 The first release. It promotes a team's ThoughtSpot content from one cluster to another

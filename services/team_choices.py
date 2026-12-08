@@ -36,7 +36,7 @@ def load_all(path) -> dict:
     if not p.is_file():
         return {}
     try:
-        data = json.loads(p.read_text() or "{}")
+        data = json.loads(p.read_text(encoding="utf-8") or "{}")
     except (OSError, ValueError):
         return {}
     return {team: _normalise(rec) for team, rec in (data or {}).items()}
@@ -57,7 +57,7 @@ def save(path, team: str, choices: dict) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(p.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
     os.replace(tmp, p)
 
 

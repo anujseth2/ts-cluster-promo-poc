@@ -19,13 +19,13 @@ def _git_dir(repo: Path):
     if dot.is_dir():
         return dot, dot
     if dot.is_file():
-        line = dot.read_text().strip()
+        line = dot.read_text(encoding="utf-8").strip()
         if line.startswith("gitdir:"):
             gd = (repo / line.split(":", 1)[1].strip()).resolve()
             common = gd
             cf = gd / "commondir"
             if cf.is_file():
-                common = (gd / cf.read_text().strip()).resolve()
+                common = (gd / cf.read_text(encoding="utf-8").strip()).resolve()
             return gd, common
     return None, None
 
@@ -33,10 +33,10 @@ def _git_dir(repo: Path):
 def _read_ref(common: Path, ref: str) -> str:
     loose = common / ref
     if loose.is_file():
-        return loose.read_text().strip()
+        return loose.read_text(encoding="utf-8").strip()
     packed = common / "packed-refs"
     if packed.is_file():
-        for line in packed.read_text().splitlines():
+        for line in packed.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if len(parts) == 2 and parts[1] == ref:
                 return parts[0]
@@ -51,12 +51,12 @@ def _tags_at(common: Path, sha: str) -> list:
     tags_dir = common / "refs" / "tags"
     if tags_dir.is_dir():
         for p in tags_dir.rglob("*"):
-            if p.is_file() and p.read_text().strip() == sha:
+            if p.is_file() and p.read_text(encoding="utf-8").strip() == sha:
                 found.append(p.relative_to(tags_dir).as_posix())
     packed = common / "packed-refs"
     if packed.is_file():
         last = None
-        for line in packed.read_text().splitlines():
+        for line in packed.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if line.startswith("^"):
                 if last and line[1:].strip() == sha:
@@ -90,7 +90,7 @@ def version_info(repo) -> dict:
         return {"tag": "", "branch": "", "sha": "", "date": "",
                 "error": "not a git checkout (a downloaded copy has no version to read)"}
     try:
-        head = (gd / "HEAD").read_text().strip()
+        head = (gd / "HEAD").read_text(encoding="utf-8").strip()
         if head.startswith("ref:"):
             ref = head.split(":", 1)[1].strip()
             branch = ref.rsplit("refs/heads/", 1)[-1]
