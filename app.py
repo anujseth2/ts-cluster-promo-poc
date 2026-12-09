@@ -6400,8 +6400,11 @@ elif step == 5:
                                                     for o in _objs if o["source_id"]])
                 _td = reshare.read_permissions(_tc, [(o["target_id"], o["meta_type"])
                                                     for o in _objs if o["target_id"]])
+                # Some customers name groups per cluster (-DEV-, -TEST-, -PROD-), so a group missing under
+                # its source name is looked up under the target's; it is only ever offered.
+                _ren = None if _LEGACY else reshare.name_swap(*_direction())
                 return reshare.plan(_objs, _sd, _td, reshare.principal_checker(_tc),
-                                    reshare.session_user(_tc))
+                                    reshare.session_user(_tc), rename=_ren)
 
             _rcol1, _rcol2 = st.columns([1, 4])
             with _rcol1:
@@ -6428,8 +6431,12 @@ elif step == 5:
                 with _rcol2:
                     st.markdown(" · ".join(_bits))
                 # Status sits next to what it is about, so it stays in view in a narrow window.
+                _src_c, _tgt_c = _direction()
+                _any_ren = any(r.get("target_principal") for r in _rs_rows)
                 st.dataframe(_sno(pd.DataFrame([{
-                    "Object": r["object"], "Share with": r["principal"] or "—",
+                    "Object": r["object"], "Share with": reshare.target_name(r) or "—",
+                    **({f"Name on {_src_c}": (r["principal"] if r.get("target_principal")
+                                              else "")} if _any_ren else {}),
                     "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
                     "Group or user": reshare.KIND.get(r["ptype"], ""),
                     "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
@@ -6438,9 +6445,24 @@ elif step == 5:
                     st.warning("Some groups or users don't exist on the target, so they were not "
                                "shared. If a group has a different name there, share it by hand "
                                "or create it, then check again.")
-                _todo = _n.get(reshare.ADD, 0)
+                # Groups found only under the target cluster's name: listed for a decision, never
+                # shared by default, since a test group can hold different people on purpose.
+                _offers = reshare.rename_offers(_rs_rows)
+                _take = []
+                if _offers:
+                    st.markdown(f"##### Groups found under their {_tgt_c} name")
+                    st.caption(f"These groups don't exist on {_tgt_c} under the name they have on "
+                               f"{_src_c}, but a group with the {_tgt_c} name does. Nothing is "
+                               f"shared with them unless you tick it: check that the {_tgt_c} "
+                               "group is meant to get this content.")
+                    for _s, _t, _c in _offers:
+                        if st.checkbox(f"Share with `{_t}`  ·  shared on {_src_c} with `{_s}`  ·  "
+                                       f"{_c} object(s)", value=False, key=f"rs_ren::{_s}::{_t}"):
+                            _take.append((_s, _t))
+                _todo = _n.get(reshare.ADD, 0) + sum(c for s, t, c in _offers if (s, t) in _take)
                 if _todo and st.button(f"Add {_todo} share(s) on the target", type="primary",
                                        key="rs_apply"):
+                    reshare.accept_renames(_rs_rows, _take)
                     with st.spinner("Sharing on the target…"):
                         reshare.apply(target_client(), _rs_rows)
                     try:
@@ -6452,9 +6474,10 @@ elif step == 5:
                                 "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                                 "host": _cluster_host("target"), "team": team_name,
                                 "direction": _direction(),
-                                "rows": [{k: r[k] for k in ("object", "kind", "target_id",
-                                                             "principal", "ptype", "level",
-                                                             "why", "status")}
+                                "rows": [{**{k: r[k] for k in ("object", "kind", "target_id",
+                                                               "principal", "ptype", "level",
+                                                               "why", "status")},
+                                          "shared_with": reshare.target_name(r)}
                                          for r in _rs_rows]}) + "\n")
                     except Exception:
                         pass

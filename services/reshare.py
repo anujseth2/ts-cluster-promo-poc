@@ -10,6 +10,11 @@ The rules:
     nothing is removed or lowered, so running it again changes nothing.
   * Groups and users are matched by name. One that doesn't exist on the target is flagged and
     not shared, never guessed.
+  * A group missing under its own name may exist under the target cluster's name: some customers
+    name their groups per cluster (...-DEV-... on dev, ...-TEST-... on test). Such a group is
+    offered as "renamed on the target", with the
+    source name beside it, and shared only when the operator ticks it, because a test group can
+    hold different people on purpose. Users are never renamed.
   * The author's edit is skipped when the author is the account doing the import (it owns the
     object there already) or ThoughtSpot's own `system`.
 
@@ -17,13 +22,66 @@ Calls: security/metadata/fetch-permissions (DEFINED) on both clusters, groups/se
 users/search on the target, and security/metadata/share (needs `message`, even with
 notify_on_share off).
 """
+import re
+
 LEVEL = {"NO_ACCESS": 0, "READ_ONLY": 1, "MODIFY": 2}
 WORD = {"READ_ONLY": "view", "MODIFY": "edit"}
 KIND = {"USER_GROUP": "group", "USER": "user"}
 
-ADD, ALREADY, MISSING, OWNER, NOT_LANDED, NO_SOURCE = (
+ADD, ALREADY, MISSING, OWNER, NOT_LANDED, NO_SOURCE, RENAMED = (
     "add", "already there", "not on the target", "owner already", "object not on the target",
-    "object not found on the source")
+    "object not found on the source", "renamed on the target")
+
+
+def name_swap(source_cluster, target_cluster):
+    """A function giving a group's name on the target cluster: the source cluster's name swapped
+    for the target's wherever it stands as a whole word in the group name, in the same case
+    ("BI-DEV-SALES-ANALYST" to "BI-TEST-SALES-ANALYST" for dev to test; "DEVELOPERS" is left
+    alone). Returns None for a name the swap doesn't change, and
+    the function itself is None when either cluster has no name."""
+    src, tgt = (source_cluster or "").strip(), (target_cluster or "").strip()
+    if not src or not tgt or src.lower() == tgt.lower():
+        return None
+    pat = re.compile(r"(?<![A-Za-z0-9])" + re.escape(src) + r"(?![A-Za-z0-9])", re.IGNORECASE)
+
+    def _case(m):
+        w = m.group(0)
+        if w.isupper():
+            return tgt.upper()
+        if w.islower():
+            return tgt.lower()
+        return tgt[:1].upper() + tgt[1:].lower() if w[:1].isupper() else tgt
+
+    def swap(name):
+        out = pat.sub(_case, name or "")
+        return out if out != (name or "") else None
+    return swap
+
+
+def target_name(row):
+    """The name a row's share goes to on the target: the renamed group when it was offered one."""
+    return row.get("target_principal") or row["principal"]
+
+
+def rename_offers(rows):
+    """[(source group, target group, objects)] for the renamed groups still awaiting a decision."""
+    n = {}
+    for r in rows:
+        if r["status"] == RENAMED:
+            k = (r["principal"], r["target_principal"])
+            n[k] = n.get(k, 0) + 1
+    return [(s, t, c) for (s, t), c in sorted(n.items())]
+
+
+def accept_renames(rows, pairs):
+    """Turn the renamed rows of the (source group, target group) pairs the operator ticked into
+    shares to add. The rest stay offered and are never sent."""
+    want = {(s.lower(), t.lower()) for s, t in pairs}
+    for r in rows:
+        if r["status"] == RENAMED and (r["principal"].lower(),
+                                       r["target_principal"].lower()) in want:
+            r["status"] = ADD
+    return rows
 
 
 def source_grants(detail, author_edit=True):
@@ -63,7 +121,7 @@ def target_level(detail, ptype, name):
     return "NO_ACCESS"
 
 
-def plan(objects, src_details, tgt_details, exists, importer, author_edit=True):
+def plan(objects, src_details, tgt_details, exists, importer, author_edit=True, rename=None):
     """One row per (object, principal).
 
     objects: [{name, kind, meta_type, source_id, target_id}], source_id / target_id None when
@@ -71,6 +129,8 @@ def plan(objects, src_details, tgt_details, exists, importer, author_edit=True):
     src_details / tgt_details: {id: DEFINED permission detail}.
     exists(ptype, name) -> bool, for the target cluster.
     importer: the username doing the import (it owns what it created).
+    rename: name_swap(...) for the direction, or None. A group missing under its own name is
+            looked up under the swapped name, and when found is offered (RENAMED), not added.
     """
     rows = []
     me = (importer or "").lower()
@@ -83,16 +143,24 @@ def plan(objects, src_details, tgt_details, exists, importer, author_edit=True):
             continue
         grants = source_grants(src_details.get(o["source_id"]), author_edit)
         for g in grants:
-            status = ADD
+            status, on_target = ADD, None
             if g["why"] == "author" and g["name"].lower() in (me, "system"):
                 status = OWNER
             elif not exists(g["type"], g["name"]):
                 status = MISSING
-            elif LEVEL[target_level(tgt_details.get(o["target_id"]), g["type"], g["name"])] \
+                alt = rename(g["name"]) if rename and g["type"] == "USER_GROUP" else None
+                if alt and exists(g["type"], alt):
+                    on_target = alt
+                    status = RENAMED
+            if status in (ADD, RENAMED) and LEVEL[target_level(
+                    tgt_details.get(o["target_id"]), g["type"], on_target or g["name"])] \
                     >= LEVEL[g["level"]]:
                 status = ALREADY
-            rows.append({**_obj(o), "principal": g["name"], "ptype": g["type"],
-                         "level": g["level"], "why": g["why"], "status": status})
+            row = {**_obj(o), "principal": g["name"], "ptype": g["type"],
+                   "level": g["level"], "why": g["why"], "status": status}
+            if on_target:
+                row["target_principal"] = on_target
+            rows.append(row)
     return rows
 
 
@@ -107,7 +175,7 @@ def batches(rows):
     out = {}
     for r in rows:
         if r["status"] == ADD:
-            out.setdefault((r["meta_type"], r["ptype"], r["principal"], r["level"]),
+            out.setdefault((r["meta_type"], r["ptype"], target_name(r), r["level"]),
                            []).append(r["target_id"])
     return out
 
@@ -169,8 +237,8 @@ def apply(client, rows, message="Shared to match the source cluster after a prom
     todo = [r for r in rows if r["status"] == ADD]
     after = read_permissions(client, sorted({(r["target_id"], r["meta_type"]) for r in todo}))
     for r in todo:
-        err = errors.get((r["target_id"], r["ptype"], r["principal"].lower()))
-        now = target_level(after.get(r["target_id"]), r["ptype"], r["principal"])
+        err = errors.get((r["target_id"], r["ptype"], target_name(r).lower()))
+        now = target_level(after.get(r["target_id"]), r["ptype"], target_name(r))
         if LEVEL[now] >= LEVEL[r["level"]]:
             r["status"] = "added"
         else:
