@@ -634,10 +634,14 @@ def _choices_snapshot() -> dict:
     """This run's choices in the shape they are remembered in (see services/team_choices)."""
     src_case = (st.session_state.get("_source_case_durable")
                 or st.session_state.get("_source_col_map") or {})
+    # A recasing approved in an earlier run keeps the casing it was remembered with when this
+    # run's warehouse read doesn't cover its table (another model's promotion). Without this,
+    # reading the warehouse for one model saved the team's recasings for every other model away.
+    remembered = (st.session_state.get("_choices_remembered") or {}).get("recase_source") or {}
     rec_src = {}
     for _sk in st.session_state.get("recase_approved") or set():
         _t, _, _c = _sk.partition("::")
-        _v = (src_case.get(_t) or {}).get(_c)
+        _v = (src_case.get(_t) or {}).get(_c) or remembered.get(_sk)
         if _v:
             rec_src[_sk] = _v
     return {"drop_columns": sorted(st.session_state.get("skip_columns") or set()),
@@ -2624,7 +2628,10 @@ elif step == 2:
                 st.session_state._source_type_map = _stm
                 # The casing approvals below are re-applied on every re-export, so keep the casing
                 # they were approved against even after the working map is cleared.
-                st.session_state._source_case_durable = _sm
+                # Merged, not replaced: the durable map also holds the team's remembered recasings
+                # for tables this promotion doesn't include.
+                st.session_state._source_case_durable = {
+                    **(st.session_state.get("_source_case_durable") or {}), **_sm}
                 st.rerun()
 
         _src_ran = "_source_col_map" in st.session_state    # a read has happened this session

@@ -69,3 +69,24 @@ def test_the_same_selection_keeps_its_state(tmp_path, monkeypatch):
     p.source.resolve_promotion = lambda *a, **k: (_ for _ in ()).throw(AssertionError("re-resolved"))
     p.run()
     assert len(p.state("_source_col_map")) == 29, "a rerun with the same picks clears nothing"
+
+
+def test_reading_another_models_warehouse_keeps_the_teams_recasings(tmp_path, monkeypatch):
+    """Run on a real cluster: the team had a remembered source recasing on model A's table. A
+    warehouse read for model B replaced the casing map with B's tables only, and the end-of-run
+    save wrote the team's choices back without A's recasing (15 remembered choices became 14)."""
+    s = _left_from_model_a()
+    s["selected_asset_ids"], s["_resolved_key"] = {"m_a"}, ("m_a",)
+    p = Page(tmp_path, monkeypatch, state=s)
+    path = p.dir / "config" / "choices.local.json"
+    remembered = {"drop_columns": [], "realign_types": {}, "recase_target": {},
+                  "recase_source": {"a_dim::location_id": "LOCATION_ID"}}
+    team_choices.save(path, "Example Team", remembered)
+    p.at.session_state["_choices_loaded_for"] = "Example Team"
+    p.at.session_state["_choices_remembered"] = remembered
+    p.at.session_state["recase_approved"] = {"a_dim::location_id"}
+    p.at.session_state["_source_case_durable"] = {"b_fact": {"week": "WEEK"}}   # B's read only
+    p.at.session_state["_source_col_map"] = {"b_fact": {"week": "WEEK"}}
+    p.run()
+    assert team_choices.load(path, "Example Team")["recase_source"] == {
+        "a_dim::location_id": "LOCATION_ID"}
