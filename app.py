@@ -862,9 +862,31 @@ def _gop_validate(client):
     return _f
 
 
+def _promotion_tables() -> set:
+    """Lowercased name of every table this promotion exported, read from the raw source export,
+    so a table pruned out of the bundle still counts. Empty before the first export."""
+    return set(_source_table_coords()) | {str(t).strip().lower()
+                                          for t in (st.session_state.get("prune_tables") or ())}
+
+
+def _drops_here() -> set:
+    """The dropped columns (`table::col`) on THIS promotion's tables.
+
+    dropped_col_names also carries the team's remembered drops for every other model it has
+    promoted, so reading it whole made a 5-table promotion report another model's 12 drops and
+    scan (and offer to clean up) that other model's objects on the target. With no export to
+    scope by, everything is kept: a scan that looks at too much is safe, one that looks at
+    nothing reads as "nothing depends on it"."""
+    drops = {str(x) for x in (st.session_state.get("dropped_col_names") or set())}
+    tables = _promotion_tables()
+    if not tables:
+        return drops
+    return {d for d in drops if "::" not in d or d.split("::")[0].strip().lower() in tables}
+
+
 def _gop_qualified():
     """The dropped columns as `table::col`, so a model column or join is matched on its table."""
-    return {str(x) for x in ((st.session_state.get("dropped_col_names") or set())
+    return {str(x) for x in (_drops_here()
                              | (st.session_state.get("dropped_cascade_names") or set()))
             if "::" in str(x)}
 
@@ -4238,7 +4260,7 @@ elif step == 3:
                 # whatever has been dropped so far this run. (_scan_names lives in the Git
                 # Operations block and is not in scope here; using it was a NameError.)
                 _blk_scan_names = scan_names_for_drops(
-                    st.session_state.get("dropped_col_names") or set(),
+                    _drops_here(),
                     (st.session_state.get("dropped_cascade_names") or set())
                     | {c for c in _col_deps if c})
                 if _blk_names:
@@ -4328,7 +4350,7 @@ elif step == 3:
                                 _bmodels = {(d.get("model") or d.get("worksheet") or {}).get("name")
                                             for d in _bdocs}
                                 _gone = {str(x).split("::")[-1].strip().lower() for x in
-                                         (st.session_state.get("dropped_col_names") or set())}
+                                         _drops_here()}
                                 for _col in sorted(_col_deps, key=str.lower):
                                     _jm = match_join_names([n for n in _col_deps[_col] if n in _jcand],
                                                            _jdocs, column=_col)
@@ -4374,7 +4396,7 @@ elif step == 3:
                             # matched on `table::COL` and not on a bare name that happens to exist
                             # on another table too.
                             _qual = {str(x) for x in
-                                     ((st.session_state.get("dropped_col_names") or set())
+                                     (_drops_here()
                                       | (st.session_state.get("dropped_cascade_names") or set()))
                                      if "::" in str(x)}
                             # On a first dry run a blocked column is only found missing, not
@@ -5332,7 +5354,7 @@ elif step == 3:
             # dependent model columns and formulas a drop takes with it — and (b) re-counts the same
             # drops each time a re-export re-applies the durable skip set. That's how 9 dropped
             # columns reported as 40. The cascade is still shown in Import Results.
-            dropped_count = len(st.session_state.get("dropped_col_names", set()) or set())
+            dropped_count = len(_drops_here())
             # Total distinct removals = the columns you chose PLUS the model columns / formulas that
             # came out with them. Showing both makes the two numbers reconcile instead of looking
             # like a discrepancy (the old single figure double-counted on every re-export).
@@ -5539,7 +5561,7 @@ elif step == 4:
                     # tick past the panel. Only a column that vanished from the SOURCE without
                     # anyone asking is a surprise worth stopping for.
                     _chosen = scan_names_for_drops(
-                        st.session_state.get("dropped_col_names") or set(),
+                        _drops_here(),
                         st.session_state.get("dropped_cascade_names") or set())
                     _expected, _surprise = [], []
                     for _s in silent:
@@ -5599,7 +5621,7 @@ elif step == 4:
                 # liveboards that already exist ON THE TARGET, and the operator usually cannot see
                 # all of them (GSK has no RBAC/OMS, so there is no limited-admin path).
                 _scan_names = scan_names_for_drops(
-                    st.session_state.get("dropped_col_names") or set(),
+                    _drops_here(),
                     st.session_state.get("dropped_cascade_names") or set())
                 if _scan_names:
                     st.divider()
@@ -5611,8 +5633,7 @@ elif step == 4:
                             with st.status("Asking the target what depends on these columns…",
                                            expanded=True) as _ds:
                                 try:
-                                    _tnames = sorted({s.split("::")[0] for s in
-                                                      (st.session_state.get("dropped_col_names") or set())
+                                    _tnames = sorted({s.split("::")[0] for s in _drops_here()
                                                       if "::" in s})
                                     _ds.write(f"Resolving {len(_tnames)} table(s) on the target…")
                                     _tgt = target_client()
@@ -6119,7 +6140,7 @@ elif step == 5:
         # What the promotion dropped / pruned, by name.
         ps           = st.session_state.get("prune_summary") or {}
         prune_names  = sorted(st.session_state.get("prune_tables", set()))
-        dropped_cols = sorted(st.session_state.get("dropped_col_names", set()))
+        dropped_cols = sorted(_drops_here())
         dropped_vizs = st.session_state.get("dropped_vizs_count", 0)
         if prune_names or dropped_cols or dropped_vizs:
             with st.expander("What was dropped / pruned from this promotion",
@@ -6186,8 +6207,7 @@ elif step == 5:
             _src_cdw   = st.session_state.get("_source_col_map") or {}
             _tgt_cdw   = st.session_state.get("_warehouse_col_map") or {}
             _landed    = st.session_state.get("_landed_col_map") or {}
-            _dropped_n = {str(d).strip().lower() for d in
-                          (st.session_state.get("dropped_col_names") or set())}
+            _dropped_n = {str(d).strip().lower() for d in _drops_here()}
             _recased_n = {str(r).strip().lower() for r in
                           (st.session_state.get("_recase_applied_set") or set())}
             _realign_n = {str(k).strip().lower(): v for k, v in
