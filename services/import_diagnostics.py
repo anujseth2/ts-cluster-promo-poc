@@ -572,13 +572,36 @@ def _reachable(node, facts) -> set:
             if b in adj:
                 adj[a].add(b)
                 adj[b].add(a)
-    seen, stack = set(), list(facts)
-    while stack:
-        t = stack.pop()
-        if t not in seen:
-            seen.add(t)
-            stack.extend(adj[t] - seen)
-    return seen
+    parts, seen = [], set()
+    for start in sorted(present):
+        if start in seen:
+            continue
+        part, stack = set(), [start]
+        while stack:
+            t = stack.pop()
+            if t not in part:
+                part.add(t)
+                stack.extend(adj[t] - part)
+        seen |= part
+        parts.append(part)
+    return main_part(parts, facts) or set()
+
+
+def main_part(parts, facts):
+    """The ONE part of a split model that stays: the one holding the most facts, then the one with
+    the most tables. Two parts can never both stay, since ThoughtSpot refuses a model of two
+    separately joined groups. Keeping every part that held a "fact" kept a GSK location dim
+    (2026-12-10): it declares its only join MANY_TO_ONE from its own end, so by
+    cardinality it is a fact too, and a drop of its own key pruned nothing. A real fact left on
+    its own still wins over a part with no fact (the 2026-12-07 rule). None when no part holds a
+    fact; a tie on both counts keeps the tied parts, as before."""
+    fl = {f.lower() for f in facts or ()}
+    scored = [(len({n.lower() for n in p} & fl), len(p), p) for p in parts]
+    scored = [x for x in scored if x[0]]
+    if not scored:
+        return None
+    best = max((x[0], x[1]) for x in scored)
+    return set().union(*[x[2] for x in scored if (x[0], x[1]) == best])
 
 
 def _entries(node) -> list:

@@ -943,3 +943,53 @@ def test_without_cardinality_a_join_only_column_whose_table_is_cut_off_is_still_
         {"customerid"}, {"m": json.dumps(doc)}.get, lambda i: [],
         qualified={"jk_sales_d6::customerID"})
     assert actions == [] and blocked and "every join" in blocked[0]["reason"]
+
+
+def _dims_declared_many_to_one():
+    """GSK's shape (2026-12-10): several tables declare MANY_TO_ONE INTO the
+    bridge from their own end, so by cardinality each of them looks like a fact, the location
+    dim included. Its only join is on its own key."""
+    j = lambda w, on: {"with": w, "on": on, "type": "INNER", "cardinality": "MANY_TO_ONE"}
+    return json.dumps({"model": {"name": "Bridge Target Model", "model_tables": [
+        {"name": "fact_bridge"},
+        {"name": "dim_ddd", "joins": [j("fact_bridge", "[dim_ddd::ACCOUNT_ID] = [fact_bridge::ACCOUNT_ID]")]},
+        {"name": "fact_sales", "joins": [j("fact_bridge", "[fact_sales::CID] = [fact_bridge::CID]"),
+                                         j("dim_product", "[fact_sales::PRODUCT_KEY] = [dim_product::PRODUCT_KEY]")]},
+        {"name": "dim_product"},
+        {"name": "dim_location", "joins": [j("fact_bridge", "[dim_location::LOCATION_ID] = [fact_bridge::LOCATION_ID]")]}],
+        "columns": [{"name": "Sales", "column_id": "fact_sales::SALES"},
+                    {"name": "Product", "column_id": "dim_product::NAME"},
+                    {"name": "City", "column_id": "dim_location::CITY"}]}})
+
+
+def test_a_dim_that_declares_its_only_join_many_to_one_is_still_cut_off():
+    """GSK 2026-12-10: the plan said "1 join goes" and pruned nothing, because the location dim,
+    on the many side of the join it declares, counted as a fact and its lone part was kept as
+    well as the main one. A split model keeps ONE part: the one with the most facts, then the
+    most tables. Two parts can never both stay (ThoughtSpot refuses it)."""
+    tml = {"m": _dims_declared_many_to_one(), "a": _answer("By city", "City"),
+           "k": _answer("Sales", "Sales")}
+    deps = {"m": [{"id": "a", "name": "By city", "type": "QUESTION_ANSWER_BOOK"},
+                  {"id": "k", "name": "Sales", "type": "QUESTION_ANSWER_BOOK"}]}
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "Bridge Target Model", "type": "LOGICAL_TABLE"}],
+        {"location_id"}, tml.get, lambda i: deps.get(i, []),
+        qualified={"dim_location::location_id"})
+    assert blocked == []
+    by = {a["id"]: a for a in actions}
+    jk = by["m"]["join_key"]
+    assert jk["tables"] == ["dim_location"] and jk["cut_off"] == ["dim_location"]
+    assert jk["lost_columns"] == ["City"]
+    model = json.loads(by["m"]["new_edoc"])["model"]
+    assert "dim_location" not in [t["name"] for t in model["model_tables"]]
+    assert by["a"]["action"] == "delete" and "k" not in by
+
+
+def test_a_lone_fact_still_wins_over_a_part_with_no_fact():
+    """The rule the fact test was built for (2026-12-07) still holds: every join of the fact used
+    the dropped key, so the fact is alone and the dims are what is cut off."""
+    from services.import_diagnostics import table_cleanup_findings
+    from services.import_diagnostics import drop_columns
+    src = [{"edoc": _join_only()}]
+    new, _ = drop_columns(src, {"jk_sales_d6::customerID"})
+    assert [f["table"] for f in table_cleanup_findings(new, src)] == ["jk_customers"]
