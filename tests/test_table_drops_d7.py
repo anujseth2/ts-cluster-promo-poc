@@ -8,7 +8,8 @@ declares its own join to the fact.
 import json
 
 from services.import_diagnostics import (
-    confirmed_table_drops, cut_off_by_drops, joined_tables, table_cleanup_findings)
+    confirmed_table_drops, cut_off_by_drops, joined_tables, prune_tables_whole,
+    table_cleanup_findings)
 
 
 def _table(name, *cols):
@@ -65,13 +66,19 @@ def test_both_join_shapes_lose_the_dim_when_its_key_is_dropped():
 
 
 def test_a_table_still_joined_through_one_alias_is_not_dropped_whole():
-    # Only the east alias loses its join. Pruning works on the whole table, so dropping it would
-    # take the still-joined west alias with it.
+    # Only the east alias loses its join. Dropping the TABLE would take the still-joined west alias
+    # with it, so the table is never flagged; the east alias is, on its own (GSK 2026-12-09).
     mts = json.loads(ALIAS_SIDE[0]["edoc"])["model"]["model_tables"]
     mts[2]["joins"] = []
     items = [{"edoc": json.dumps({"model": {"name": "JK", "model_tables": mts,
                                             "columns": COLS}})}] + TABLES
-    assert table_cleanup_findings(items) == []
+    found = table_cleanup_findings(items)
+    assert [(f["table"], f.get("alias_of")) for f in found] == \
+        [("jk_franchise (east)", "jk_franchise")]
+    pruned, _ = prune_tables_whole(items, {"jk_franchise (east)"})
+    left = [mt.get("alias") or mt["name"] for mt in _model_node(pruned)["model_tables"]]
+    assert left == ["jk_sales", "jk_customers", "jk_franchise (west)"]
+    assert any(json.loads(i["edoc"]).get("table", {}).get("name") == "jk_franchise" for i in pruned)
 
 
 def test_a_finding_the_planned_drops_do_not_cause_starts_unticked():

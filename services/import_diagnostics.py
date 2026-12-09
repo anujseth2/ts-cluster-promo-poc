@@ -581,12 +581,85 @@ def _reachable(node, facts) -> set:
     return seen
 
 
+def _entries(node) -> list:
+    """[(entry id, table name)] for a model's entries, lowercased; the id is the alias when the
+    entry has one, which is what its columns, formulas and the other entries' joins call it."""
+    return [((mt.get("alias") or mt.get("name") or "").strip().lower(),
+             (mt.get("name") or "").strip().lower())
+            for mt in node.get("model_tables") or []]
+
+
+def _reachable_entries(node, fact_ids) -> set:
+    """_reachable per model-table ENTRY instead of per table, so two aliases of one table are told
+    apart. A join's `with` names an entry by its alias; one that names a table with no entry of that
+    id links to every entry of the table, which can only keep an entry reached, never cut one off.
+    With no fact among the entries, every entry some join touches counts as reached."""
+    ents = _entries(node)
+    ids = {e for e, _ in ents}
+    by_table = {}
+    for e, t in ents:
+        by_table.setdefault(t, set()).add(e)
+    adj = {e: set() for e in ids}
+    for mt in node.get("model_tables") or []:
+        a = (mt.get("alias") or mt.get("name") or "").strip().lower()
+        for j in mt.get("joins") or []:
+            w = (j.get("with") or "").strip().lower()
+            for b in ({w} if w in ids else by_table.get(w, set())):
+                adj[a].add(b)
+                adj[b].add(a)
+    starts = {f for f in fact_ids or () if f in ids}
+    if not starts:
+        return {e for e in ids if adj[e]}
+    seen, stack = set(), list(starts)
+    while stack:
+        e = stack.pop()
+        if e not in seen:
+            seen.add(e)
+            stack.extend(adj[e] - seen)
+    return seen
+
+
+def cut_off_aliases(node, fact_ids) -> dict:
+    """{alias id: table name} for the aliases left with no join to the model's fact while another
+    entry of the same table is still reached. The table-level checks pass over these, since the
+    table as a whole is still joined, and pruning the TABLE would take the reached alias with it.
+    GSK 2026-12-09: leaving out dim_launch_date_alignment_sob.week_id removed the join of its
+    `(weekly)` alias only; `(Monthly)` stayed joined, so nothing was pruned, the `(weekly)` alias sat
+    in Source Of Business with no join and ThoughtSpot refused the model ("Schema validation
+    failed")."""
+    ents = _entries(node)
+    if len(ents) <= 1:
+        return {}
+    reached = _reachable_entries(node, fact_ids)
+    reached_tables = {t for e, t in ents if e in reached}
+    aliased = {(mt.get("alias") or "").strip().lower()
+               for mt in node.get("model_tables") or [] if mt.get("alias")}
+    return {e: t for e, t in ents
+            if e in aliased and e not in reached and t in reached_tables}
+
+
+def _source_fact_entries(source_items) -> dict:
+    """{lowercased model name: lowercased fact ENTRY ids} from the source's models."""
+    out = {}
+    for it in source_items or []:
+        try:
+            doc = _parse_edoc(it)
+        except Exception:
+            continue
+        for key in ("model", "worksheet"):
+            node = doc.get(key)
+            if node:
+                out[(node.get("name") or "").lower()] = fact_entries(node)
+    return out
+
+
 def cut_off_by_drops(source_items, items) -> set:
     """Lowercased names of the tables the model's fact reached in the source's version of a model
     but no longer reaches in the promoted version (see _reachable): what this run's drops really
     cut off. A table that was never joined in the source, or a model with no source version, is
     not counted, and neither is the fact."""
     facts = _source_facts(source_items)
+    fents = _source_fact_entries(source_items)
 
     def _reached(its):
         out = {}
@@ -601,13 +674,20 @@ def cut_off_by_drops(source_items, items) -> set:
                     name = (node.get("name") or "").lower()
                     out[name] = (
                         _reachable(node, facts.get(name)),
-                        {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []})
+                        {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []},
+                        _reachable_entries(node, fents.get(name)),
+                        {(mt.get("alias") or "").strip().lower(): (mt.get("name") or "").lower()
+                         for mt in node.get("model_tables") or [] if mt.get("alias")})
         return out
     before, after = _reached(source_items), _reached(items)
     cut = set()
-    for model, (now, present) in after.items():
+    for model, (now, present, now_e, aliases) in after.items():
         if model in before:
             cut |= {t for t in before[model][0] if t in present and t not in now}
+            # An alias cut off while its table stays joined through another alias (see
+            # cut_off_aliases): named by the alias, which prunes that entry and nothing else.
+            cut |= {a for a in before[model][2] if a in aliases and a not in now_e
+                    and aliases[a] in now}
     return cut
 
 
@@ -651,6 +731,7 @@ def table_cleanup_findings(items, source_items=None):
     the fact. Without them a table counts as disconnected when no join touches it, which flags the
     fact too once every one of its joins used a dropped key."""
     facts_by_model = _source_facts(source_items) if source_items else {}
+    fact_entries_by_model = _source_fact_entries(source_items) if source_items else {}
     empty, disconnected = {}, {}
     for item in items:
         try:
@@ -684,6 +765,19 @@ def table_cleanup_findings(items, source_items=None):
                         "error": (f"Table '{nm}' {why}, so it's unreachable in the model. Drop "
                                   f"the table, or restore the join-key column in the target "
                                   f"warehouse to keep it.")}
+            fents = fact_entries_by_model.get((node.get("name") or "").lower(), set())
+            for alias, tbl in cut_off_aliases(node, fents).items():
+                if alias in disconnected or tbl in disconnected or tbl in empty:
+                    continue
+                mt = next(m for m in mts if (m.get("alias") or "").strip().lower() == alias)
+                shown, tname = mt.get("alias"), mt.get("name") or tbl
+                disconnected[alias] = {
+                    "kind": "drop_table", "object": shown, "table": shown, "alias_of": tname,
+                    "reason": "disconnected",
+                    "error": (f"Alias '{shown}' of table '{tname}' lost the join that connected "
+                              f"it (its join key was dropped), so it's unreachable in the model. "
+                              f"'{tname}' stays through its other alias(es). Drop this alias, or "
+                              f"keep the join-key column.")}
     out = list(empty.values())
     out += [f for k, f in disconnected.items() if k not in empty]
     return out
@@ -2214,7 +2308,10 @@ def drop_tables(items, table_names):
             if isinstance(mts, list):
                 kept_mt = []
                 for mt in mts:
-                    if (mt.get("name", "") or "").strip().lower() in targets:
+                    # By table name every entry of the table goes (its aliases are in `targets`
+                    # too); by alias only that entry, for an alias cut off while the table stays.
+                    if ((mt.get("name", "") or "").strip().lower() in targets
+                            or (mt.get("alias", "") or "").strip().lower() in targets):
                         summary["tables"] += 1
                         continue   # drop the whole table entry (its joins go with it)
                     if isinstance(mt.get("joins"), list):

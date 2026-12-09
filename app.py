@@ -714,8 +714,11 @@ def _put_back(key: str) -> None:
     for name in ("skip_columns", "dropped_col_names"):
         if st.session_state.get(name):
             st.session_state[name] = {x for x in st.session_state[name] if str(x).strip().lower() != k}
+    # The tables it cut off, and the aliases (an alias it cut off while its table stays joined
+    # through another one is pruned by its own name).
     cut = {t.strip().lower() for m in join_key_impact(
-        st.session_state.get("_source_raw_items") or [], {key}) for t in m["cut_off_tables"]}
+        st.session_state.get("_source_raw_items") or [], {key})
+        for t in list(m["cut_off_tables"]) + list(m["cut_off"])}
     if cut and st.session_state.get("prune_tables"):
         st.session_state.prune_tables = {t for t in st.session_state.prune_tables
                                          if t.strip().lower() not in cut}
@@ -4220,8 +4223,16 @@ elif step == 3:
                                                    for x in _g["joins"]):
                                                 _g["joins"].append(_j)
                                     for _m, _g in _by_model.items():
+                                        # Only the joins between the tables the blocked joins
+                                        # connect: the same column name on another table (the
+                                        # fact's own Week_ID, say) is a different column.
+                                        _pairs = {frozenset({(x.get("from_table") or "").lower(),
+                                                             (x.get("with_table") or "").lower()})
+                                                  for x in _g["joins"]}
                                         _promoted = (None if _m not in _bmodels else bool(joins_using(
-                                            [j for d in _bdocs for j in model_joins(d) if j["model"] == _m],
+                                            [j for d in _bdocs for j in model_joins(d) if j["model"] == _m
+                                             and frozenset({(j.get("from_table") or "").lower(),
+                                                            (j.get("with_table") or "").lower()}) in _pairs],
                                             _col)))
                                         _join_groups.append(describe_join_block(
                                             _col, _m, _g["names"], _g["joins"], _promoted,
@@ -4847,9 +4858,14 @@ elif step == 3:
                 for f in sorted(drop_table_find, key=lambda x: x.get("table", "")):
                     _tn = f.get("table", "?")
                     _rz = "empty — 0 columns left" if f.get("reason") == "empty" else "disconnected — join key dropped"
+                    _what = "table"
+                    if f.get("alias_of"):
+                        _what = "alias"
+                        _rz = (f"disconnected — join key dropped; `{f['alias_of']}` stays through "
+                               "its other alias(es)")
                     _sure = _tn.strip().lower() in _really
                     # The key carries the verdict, so the default follows when the drops change.
-                    if st.checkbox(f"Drop table  `{_tn}`  ·  _{_rz}_", value=_sure,
+                    if st.checkbox(f"Drop {_what}  `{_tn}`  ·  _{_rz}_", value=_sure,
                                    key=f"droptbl_{_tn}_{int(_sure)}"):
                         tbl_drop.add(_tn)
                     if not _sure:
