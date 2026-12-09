@@ -896,6 +896,15 @@ class TSClient:
             elif '"code":13003' in body.replace(" ", "") or "13003" in body:
                 detail = ("the target says no such object — it may already be gone, or it is not "
                           "visible to this account.")
+            elif "Failed to delete LOGICAL_TABLE entries" in body:
+                # Two causes, one message (VERIFIED ps-internal 2026-12-09/10): a model with an
+                # answer or liveboard built on it, for any account; AND a model with nothing on it,
+                # for a non-admin with edit access or even ownership. So it is never "lacks
+                # rights" alone, and never "not a permissions problem" either.
+                detail = ("ThoughtSpot refused to delete this model. It does that while answers "
+                          "or liveboards are still built on it, and also when this account may "
+                          "edit the model but is not allowed to delete models (a non-admin got "
+                          "this on a model with nothing built on it, even as its owner).")
             elif status == 403:
                 detail = "the account lacks rights to delete it; its owner or an admin must."
             else:

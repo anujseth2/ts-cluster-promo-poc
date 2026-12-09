@@ -43,7 +43,7 @@ from services.import_diagnostics import (
     all_or_none_outcome, NOT_IMPORTED,
 )
 from services.target_cascade import (
-    plan_tree, subtree_actions, tree_lines, delete_after_snapshot,
+    plan_tree, subtree_actions, tree_lines,
     run_plan, plan_signature, join_key_signature,
 )
 from services.table_matcher import column_signature
@@ -777,6 +777,103 @@ def _target_confirm(acts, prefix) -> bool:
             + " from the model on the target.",
             key=f"{prefix}_jk_ack::{join_key_signature(acts)}")
     return typed.strip().upper() == "DELETE" and bool(ack)
+
+
+def _plan_line_html(text):
+    """A plan line for the indented HTML rows: escaped, with its **bold** markers made bold
+    (markdown is not rendered inside raw HTML, so they showed as literal asterisks)."""
+    import html
+    import re
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(text)))
+
+
+def _gop_tml(client):
+    """id -> the object's current TML on the target, or None when it cannot be read."""
+    def _f(i):
+        try:
+            r = client.export_tml([i])
+            it = r if isinstance(r, list) else r.get("object", [])
+            return it[0].get("edoc") if it else None
+        except Exception:
+            return None
+    return _f
+
+
+def _gop_deps(client):
+    """id -> what is built on it. NOT caught, as in 2c: an unreadable dependents call read as
+    "nothing hangs off it" would let a plan run and leave the real dependents blocking."""
+    def _f(i):
+        m = client.list_dependents([i]) or {}
+        return [d for v in m.values() for d in (v or [])]
+    return _f
+
+
+def _gop_validate(client):
+    """edoc -> (ok, message) from a VALIDATE_ONLY import. WARNING passes, as in 2c."""
+    def _f(edoc):
+        try:
+            r = client.import_tml([edoc], policy="VALIDATE_ONLY")
+        except Exception as e:
+            return False, str(e)
+        bad = [x for x in r if (x.get("status") or "").upper() not in ("OK", "WARNING")]
+        return (False, bad[0].get("error") or "the target rejected it") if bad else (True, "")
+    return _f
+
+
+def _gop_qualified():
+    """The dropped columns as `table::col`, so a model column or join is matched on its table."""
+    return {str(x) for x in ((st.session_state.get("dropped_col_names") or set())
+                             | (st.session_state.get("dropped_cascade_names") or set()))
+            if "::" in str(x)}
+
+
+def _render_gop_plan(plan):
+    """Git Operations: what clearing each blocker changes on the target, ticked by root, then the
+    same confirmation and run as 2c (_target_confirm, _run_target_plan)."""
+    st.markdown("##### What clearing them changes on the target")
+    st.caption("Tick what to clear. A model loses the dropped column, and any table that leaves "
+               "dangling; answers built on it that use the column are deleted, boards lose only "
+               "the tiles that use it, and everything else built on it is kept. No model is "
+               "deleted.")
+    for b in plan.get("blocked") or []:
+        st.warning(f"**{b.get('name') or b['id']}** cannot be planned: {b['reason']}")
+    for d in plan.get("disputed") or []:
+        st.info(f"**{d.get('name') or d['id']}** was listed as using the column, but its TML "
+                "shows no reference to it, so nothing is planned for it.")
+    picked = []
+    for ln in tree_lines(plan["roots"], plan["nodes"]):
+        if ln["tickable"]:
+            if st.checkbox(ln["text"], key=f"gop_pick_{ln['id']}"):
+                picked.append(ln["id"])
+        else:
+            st.markdown(f"<div style='margin-left:2.2rem;opacity:.75;font-size:.9em'>"
+                        f"↳ {_plan_line_html(ln['text'])}</div>", unsafe_allow_html=True)
+    acts = subtree_actions(plan["nodes"], picked)
+    if not acts:
+        return
+    ns = sum(1 for a in acts if a["action"] == "strip_columns")
+    nt = sum(1 for a in acts if a["action"] == "remove_tiles")
+    nd = sum(1 for a in acts if a["action"] == "delete")
+    ok = _target_confirm(acts, "gop")
+    if st.button(f"Apply: {ns} model(s) changed, {nt} board(s) trimmed, {nd} deleted",
+                 key="gop_apply", disabled=not ok):
+        tc = target_client()
+        with st.status("Changing the target…", expanded=True) as box:
+            out = _run_target_plan({"actions": acts, "client": tc, "fetch_tml": _gop_tml(tc),
+                                    "validate": _gop_validate(tc),
+                                    "authors": plan.get("authors") or {}}, box.write)
+            box.update(label=out["reason"],
+                       state="complete" if out["status"] == "applied" else "error")
+        # run_plan stops at the first failed write and names it in `reason`; a plan that does
+        # not validate lists each object's error in `problems` and changes nothing.
+        st.session_state._tgt_del_last = {
+            "status": out["status"], "reason": out["reason"], "snap": out.get("snapshot_dir"),
+            "failed": [(q.get("name") or q.get("id"), q.get("error"))
+                       for q in out.get("problems") or []]}
+        if out["status"] == "applied":
+            st.session_state._tgt_dep_rows = None
+            st.session_state._tgt_dep_plan = None
+        st.rerun()
 
 
 def _run_target_plan(pt, write):
@@ -4371,7 +4468,7 @@ elif step == 3:
                             else:
                                 st.markdown(
                                     f"<div style='margin-left:2.2rem;opacity:.75;"
-                                    f"font-size:.9em'>↳ {_ln['text']}</div>",
+                                    f"font-size:.9em'>↳ {_plan_line_html(_ln['text'])}</div>",
                                     unsafe_allow_html=True)
                         if st.button("Re-read the target", key="casc_reread",
                                      help="Walk the target again. The list above is a snapshot "
@@ -5535,6 +5632,29 @@ elif step == 4:
                                         _h["label"] = _src.get("label") or _h.get("type")
                                         _h["in_promotion"] = (
                                             (_h.get("name") or "").strip().lower() in _promo_names)
+                                    # Planned the way 2c plans it (target_cascade): a model loses
+                                    # the column, and a table that leaves dangling; an answer that
+                                    # uses it goes; a board loses only the tiles that use it.
+                                    # Nothing that does not use the column is touched, and no
+                                    # model is deleted here: a non-admin cannot delete one even as
+                                    # its owner (ps-internal 2026-12-10), so deleting what is built
+                                    # on it first destroyed that work for nothing.
+                                    _gcands = [{"id": _h["id"], "name": _h.get("name"),
+                                                "type": _h.get("type"),
+                                                "author": _h.get("author", "")}
+                                               for _h in _hits if not _h.get("in_promotion")]
+                                    _gplan = None
+                                    if _gcands:
+                                        _ds.write(f"Planning what clearing {len(_gcands)} "
+                                                  f"object(s) changes…")
+                                        _gplan = dict(zip(
+                                            ("roots", "nodes", "blocked", "disputed"),
+                                            plan_tree(_gcands, _scan_names, _gop_tml(_tgt),
+                                                      _gop_deps(_tgt), skip_names=_promo_names,
+                                                      qualified=_gop_qualified())))
+                                        _gplan["authors"] = {c["id"]: c["author"]
+                                                             for c in _gcands}
+                                    st.session_state._tgt_dep_plan = _gplan
                                     st.session_state._tgt_dep_rows = _hits
                                     st.session_state._tgt_dep_scanned = len(_uniq)
                                     st.session_state.pop("_tgt_del_last", None)
@@ -5551,15 +5671,19 @@ elif step == 4:
                                    "A clean result is not proof that nothing depends on the column.")
                     _last_del = st.session_state.get("_tgt_del_last")
                     if _last_del:
-                        (st.success if _last_del["ok"] == _last_del["n"] else st.warning)(
-                            f"Deleted **{_last_del['ok']} of {_last_del['n']}** on the target. "
-                            f"A copy of each was saved first, in `{_last_del['snap']}`: import a "
-                            "file back to restore that object."
-                            + ("" if _last_del["ok"] == _last_del["n"] else
-                               "  The rest were NOT removed. The API accepts the request either "
-                               "way, so the account lacks rights on them and they have to go "
-                               "through their owner or an admin. They are still listed below and "
-                               "will still block the import."))
+                        # Each object's own outcome. A fixed "lacks rights" told GSK's operator
+                        # that about a model they authored (2026-12-09).
+                        (st.success if _last_del["status"] == "applied" else st.warning)(
+                            _last_del["reason"]
+                            + (f"  A copy of each object was saved first, in "
+                               f"`{_last_del['snap']}`: import a file back to restore it."
+                               if _last_del.get("snap") else "")
+                            + ("\n\n" + "\n".join(f"- **{_f[0]}**: {_f[1]}"
+                                                    for _f in _last_del["failed"])
+                               if _last_del.get("failed") else "")
+                            + ("\n\nCheck the target again before importing: its dependency "
+                               "state can lag a write by up to a minute."
+                               if _last_del["status"] == "applied" else ""))
                     if _dep_rows is not None:
                         if not _dep_rows:
                             st.success(f"No visible dependent uses these columns "
@@ -5567,16 +5691,15 @@ elif step == 4:
                                        f"checked).")
                         else:
                             import pandas as pd
-                            _dsel = st.session_state.setdefault("tgt_dep_selected", set())
-                            # Never offer an object this promotion is updating. It is listed so the
-                            # operator can see WHY it is implicated, but it is not a casualty — the
-                            # import rewrites it, and deleting it would take its own dependents with
-                            # it, most of which never used the dropped column.
-                            _inpromo = {_r.get("id") for _r in _dep_rows if _r.get("in_promotion")}
-                            for _gid in list(_dsel):
-                                if _gid in _inpromo:
-                                    _dsel.discard(_gid)
-                            _ddf = pd.DataFrame([{
+                            _n_break = sum(1 for _r in _dep_rows if not _r.get("in_promotion"))
+                            _n_own = len(_dep_rows) - _n_break
+                            st.warning(f"**{_n_break}** target object(s) reference a column this "
+                                       "promotion removes and would break, or make the import be "
+                                       "rejected."
+                                       + (f"  A further **{_n_own}** are part of this promotion "
+                                          "and are UPDATED in place, so they are left alone."
+                                          if _n_own else ""))
+                            st.dataframe(pd.DataFrame([{
                                 "#": _i + 1,
                                 "Object": _r.get("name") or "(unnamed)",
                                 "Type": _r.get("label") or _r.get("type") or "",
@@ -5585,116 +5708,16 @@ elif step == 4:
                                 "Tile(s)": (", ".join(v["id"] for v in (_r.get("vizzes") or []))
                                             + (f"  · of {_r.get('viz_total')}"
                                                if _r.get("viz_total") else "")) or "—",
-                                "Status": ("in this promotion — updated, not deleted"
-                                           if _r.get("in_promotion") else "would break"),
-                                "Delete?": (False if _r.get("in_promotion")
-                                            else _r.get("id") in _dsel),
-                                "_scoped": _r.get("id")} for _i, _r in enumerate(_dep_rows)],
-                                columns=["#", "Object", "Type", "Author", "Uses", "Tile(s)",
-                                         "Status", "Delete?", "_scoped"])
-                            _n_break = sum(1 for _r in _dep_rows if not _r.get("in_promotion"))
-                            _n_own = len(_dep_rows) - _n_break
-                            st.warning(f"**{_n_break}** target object(s) reference a column this "
-                                       "promotion removes and would break, or make the import be "
-                                       "rejected."
-                                       + (f"  A further **{_n_own}** are part of this promotion "
-                                          "and are UPDATED in place — never delete those, it would "
-                                          "take their own dependents with them." if _n_own else ""))
-                            _select_editor(
-                                _ddf, ["Delete?"], ["tgt_dep_selected"], "tgtdep",
-                                column_config={
-                                    "#":       st.column_config.TextColumn("#", width="small"),
-                                    "Object":  st.column_config.TextColumn("Object", width="large"),
-                                    "Type":    st.column_config.TextColumn("Type", width="small"),
-                                    "Author":  st.column_config.TextColumn("Author", width="medium"),
-                                    "Uses":    st.column_config.TextColumn("Uses", width="medium"),
-                                    "Tile(s)": st.column_config.TextColumn(
-                                        "Tile(s)", width="medium",
-                                        help="For a liveboard: the visualisation id(s) that use "
-                                             "the dropped column, and the board's total tiles."),
-                                    "Status":  st.column_config.TextColumn(
-                                        "Status", width="medium",
-                                        help="Objects in this promotion are rewritten by the "
-                                             "import, so they are never deletion candidates."),
-                                    "Delete?": st.column_config.CheckboxColumn(
-                                        "Delete?", width="small",
-                                        help="Permanently delete this object ON THE TARGET. "
-                                             "Ignored for rows that are part of this promotion."),
-                                },
-                                disabled=["#", "Object", "Type", "Author", "Uses", "Tile(s)",
-                                          "Status"])
-                            _picked = [r for r in _dep_rows
-                                       if r.get("id") in _dsel and not r.get("in_promotion")]
-                            if _picked:
-                                st.error(f"**{len(_picked)} object(s) will be PERMANENTLY DELETED "
-                                         f"on `{_cluster_host('target')}`.** It removes "
-                                         "someone else's work and ThoughtSpot has no undo. A copy "
-                                         "of each is saved first, so it can be imported back. "
-                                         "Type **DELETE** to confirm.")
-                                _typed = st.text_input("Confirm deletion", key="tgt_del_confirm",
-                                                       label_visibility="collapsed",
-                                                       placeholder="type DELETE")
-                                if st.button(f"Delete {len(_picked)} object(s) on the target",
-                                             key="do_tgt_del", type="secondary",
-                                             disabled=_typed.strip().upper() != "DELETE"):
-                                    import datetime as _dt
-                                    _gsnap = (Path(__file__).resolve().parent / "logs"
-                                              / "snapshots"
-                                              / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
-
-                                    def _gwrite(_n, _t):
-                                        _gsnap.mkdir(parents=True, exist_ok=True)
-                                        (_gsnap / _n).write_text(_t, encoding="utf-8")
-                                        return str(_gsnap / _n)
-
-                                    def _gtml(_i):
-                                        try:
-                                            _x = target_client().export_tml([_i])
-                                            _it = _x if isinstance(_x, list) else _x.get("object", [])
-                                            return _it[0].get("edoc") if _it else None
-                                        except Exception:
-                                            return None
-
-                                    _res, _ok = {}, 0
-                                    with st.status("Deleting on the target…", expanded=True) as _dl:
-                                        # Every object is saved before the first one is deleted,
-                                        # and one that can't be saved stops the lot. Each delete
-                                        # is VERIFIED: ps-internal 2026-09-22, deleting an object
-                                        # you lack rights to returns 204 and changes nothing.
-                                        _dl.write("Saving each object's current TML…")
-                                        try:
-                                            _res, _gpaths = delete_after_snapshot(
-                                                _picked, _gtml, _gwrite,
-                                                target_client().delete_metadata_verified,
-                                                on_result=lambda _r, _okd, _s: _dl.write(
-                                                    ("✓ " if _okd else "✗ ")
-                                                    + f"{_r.get('name')}: {_s}"))
-                                        except Exception as _e:
-                                            _dl.update(label=f"Stopped before deleting anything: "
-                                                             f"{_e}", state="error")
-                                            _gpaths = None
-                                        if _gpaths is not None:
-                                            _dl.write(f"Saved {len(_gpaths)} file(s) to "
-                                                      f"`{_gsnap}`. Import one back to restore it.")
-                                            _log_target_delete(_cluster_host("target"), team_name,
-                                                               _picked, _res, snapshot=str(_gsnap))
-                                            _ok = sum(1 for v in _res.values() if v == "deleted")
-                                            _dl.update(label=f"Deleted {_ok} of {len(_picked)} "
-                                                             f"(copies in {_gsnap.name}, logged to "
-                                                             f"logs/target_deletes.jsonl)",
-                                                       state="complete" if _ok == len(_picked)
-                                                       else "error")
-                                    if _gpaths is not None:
-                                        # Kept for the next run: the rerun below clears this
-                                        # status box, and where the copies went must stay visible.
-                                        st.session_state._tgt_del_last = {
-                                            "ok": _ok, "n": len(_picked), "snap": str(_gsnap)}
-                                        st.session_state._tgt_dep_rows = [
-                                            r for r in _dep_rows
-                                            if _res.get(r.get("id")) != "deleted"]
-                                        _dsel.clear()
-                                        st.session_state.pop("tgt_del_confirm", None)
-                                        st.rerun()
+                                "Status": ("in this promotion — updated, not touched"
+                                           if _r.get("in_promotion") else "would break")}
+                                for _i, _r in enumerate(_dep_rows)]),
+                                hide_index=True, use_container_width=True)
+                            _gplan = st.session_state.get("_tgt_dep_plan")
+                            if _n_break and _gplan is None:
+                                st.info("Check the target again to plan the clean-up: this list "
+                                        "was read by an earlier version of the tool.")
+                            elif _gplan:
+                                _render_gop_plan(_gplan)
                     st.divider()
 
                 if st.button("Merge & Import to Target", type="primary",

@@ -242,17 +242,17 @@ def _walk(seeds, column_names, fetch_tml, fetch_deps, skip_ids=(), skip_names=()
             # stays is the fact's and a dim that loses its only join is what is cut off. Without
             # cardinality this is the old rule: a table no join touches is cut off.
             cut = {f["table"] for f in table_cleanup_findings(new_items, [{"edoc": edoc}])}
-            own = {(mt.get("name") or "").strip().lower()
-                   for mt in (node.get("model_tables") or [])
-                   if (mt.get("alias") or mt.get("name") or "").strip().lower()
-                   in {s.split("::")[0].strip().lower() for s in scoped if "::" in s}}
-            if cut & {t.lower() for t in own} or (cut and len(cut) >= len(
-                    {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []})):
+            # A table left dangling is pruned, the column's own table included: that is what the
+            # source drop screen does (confirmed_table_drops), and a dim whose own key is dropped
+            # has nothing left to join on (it was refused here from 2026-11-06 to 2026-12-10).
+            # Refused only when every table would go: with no join left, nothing says which table
+            # the model keeps.
+            if cut and len(cut) >= len(
+                    {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []}):
                 blocked.append({"id": oid, "name": obj.get("name"),
-                                "reason": "every join that connects the column's own table uses "
-                                          "the column, so removing it would cut that table off "
-                                          "the model as well. Change the model's joins by hand "
-                                          "first."})
+                                "reason": "removing it takes out every join in the model, so "
+                                          "there is no way to tell which table the model should "
+                                          "keep. Change the model's joins by hand first."})
                 continue
             lost = []
             if cut:

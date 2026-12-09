@@ -635,13 +635,37 @@ def test_a_join_key_can_be_swept_and_the_plan_says_what_goes_with_it():
     assert "a2" not in by, "an answer on a column that stays is left alone"
 
 
-def test_a_join_key_that_holds_the_columns_own_table_on_is_refused():
+def test_a_join_key_whose_removal_leaves_no_join_at_all_is_refused():
     tml = {"m": _sob(all_joins_use_key=True)}
     actions, blocked = plan_cascade(
         [{"id": "m", "name": "Source Of Business", "type": "LOGICAL_TABLE"}],
         {"diagnosis_category"}, tml.get, lambda i: [],
         qualified={_F + "::diagnosis_category"})
-    assert actions == [] and blocked and "cut that table off" in blocked[0]["reason"]
+    assert actions == [] and blocked and "every join" in blocked[0]["reason"]
+
+
+def test_a_dims_own_key_dropped_prunes_the_dim_and_keeps_what_does_not_use_it():
+    """GSK 2026-12-09 (location_id): the dropped column is the dim's OWN join key. The dim has
+    nothing left to join on, so it is pruned, as the source drop screen does, with its columns;
+    an answer on those columns goes and an answer on the fact is kept. This used to be refused."""
+    tml = {"m": _join_only(), "a": _answer("By state", "Customer State"),
+           "k": _answer("Total", "Total Price")}
+    deps = {"m": [{"id": "a", "name": "By state", "type": "QUESTION_ANSWER_BOOK"},
+                  {"id": "k", "name": "Total", "type": "QUESTION_ANSWER_BOOK"}]}
+    actions, blocked = plan_cascade(
+        [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
+        {"customerid"}, tml.get, lambda i: deps.get(i, []),
+        qualified={"jk_customers::customerID"})
+    assert blocked == []
+    by = {a["id"]: a for a in actions}
+    jk = by["m"]["join_key"]
+    assert jk["tables"] == ["jk_customers"] and jk["lost_columns"] == ["Customer State"]
+    model = json.loads(by["m"]["new_edoc"])["model"]
+    assert [t["name"] for t in model["model_tables"]] == ["jk_sales_d6"]
+    assert "joins" not in model["model_tables"][0] or not model["model_tables"][0]["joins"]
+    assert [c["name"] for c in model["columns"]] == ["Total Price"]
+    assert by["a"]["action"] == "delete", "an answer on the pruned dim's column goes"
+    assert "k" not in by, "an answer that uses neither the column nor the dim is kept"
 
 
 # ── Git Operations: deleting whole dependents on the target ───────────────────────────────────
@@ -909,7 +933,7 @@ def test_a_bare_column_name_never_plans_a_join():
 
 def test_without_cardinality_a_join_only_column_whose_table_is_cut_off_is_still_refused():
     """No direction in the joins, so nothing says which table is the fact: both ends lose their
-    only join, the column's own table included, and the guard refuses as before."""
+    only join, every table would go, and the guard refuses."""
     doc = json.loads(_join_only())
     for mt in doc["model"]["model_tables"]:
         for j in mt.get("joins") or []:
@@ -918,4 +942,4 @@ def test_without_cardinality_a_join_only_column_whose_table_is_cut_off_is_still_
         [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
         {"customerid"}, {"m": json.dumps(doc)}.get, lambda i: [],
         qualified={"jk_sales_d6::customerID"})
-    assert actions == [] and blocked and "cut that table off" in blocked[0]["reason"]
+    assert actions == [] and blocked and "every join" in blocked[0]["reason"]

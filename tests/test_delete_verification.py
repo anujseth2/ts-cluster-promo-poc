@@ -397,3 +397,21 @@ def test_obj_id_search_refusal_raises_instead_of_reporting_no_obj_id():
         assert "no conclusion" in str(e).lower()
     else:
         raise AssertionError("a refused obj_id lookup looked like 'this object has no obj_id'")
+
+
+def test_a_model_with_answers_on_it_is_not_called_a_permission_problem():
+    # ps-internal 2026-12-09, and GSK the same day on a model the operator owned.
+    class _C(TSClient):
+        def __init__(self): self.checks = 0
+        def _delete_once(self, metadata_type, identifier):
+            return _BodyResp(500, {"error": {"message": {"debug": {"debug":
+                             "Failed to delete LOGICAL_TABLE entries. All other metadata "
+                             "successfully deleted."}}}})
+        def object_exists(self, *a):
+            self.checks += 1
+            return True
+    ok, status, detail = _C().delete_metadata_verified("LOGICAL_TABLE", "m1")
+    assert ok is False and status == 500
+    # Both causes, because the same 500 comes back for either (ps-internal 2026-12-10).
+    assert "answers or liveboards are still built on it" in detail
+    assert "not allowed to delete models" in detail and "not a permissions problem" not in detail
