@@ -646,6 +646,44 @@ def _choices_snapshot() -> dict:
             "recase_target": dict(st.session_state.get("recase_target_approved") or {})}
 
 
+# Everything one promotion leaves in the session: the bundle, its validation, the source
+# warehouse read, what was dropped, the import and the share plan. A fresh fetch clears it, and
+# so does a changed selection: otherwise the next model showed the previous model's source
+# read ("Read 29 source table(s)" for a 5-table model) and its dropped and cascade names.
+_PROMOTION_STATE = (
+    "dep_info",
+    "_resolved_key", "excluded",
+    "_promo_id2name", "_promo_present", "obj_id_status",
+    "table_alignment", "transformed_items", "import_results", "recon_report",
+    "_rs_rows",
+    # A fresh fetch is a new promotion. Without these, Git Operations kept
+    # showing the previous run's "Import complete." and no import button.
+    "import_phase", "import_core_results", "import_leaf_files",
+    "import_leaf_errors", "import_core_failed", "merge_failed",
+    # The sidebar's connection rows come from these. Left behind, a fetch
+    # that finds nothing (e.g. an AD group that doesn't exist) still showed
+    # the previous run's source connection.
+    "_export_conn_names", "_selected_conn_names", "_selected_conn_err",
+    "_sel_tables", "_sel_target_err",
+    "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
+    "_landed_col_map", "dropped_cascade_names",
+    "dropped_vizs_count", "prune_summary",
+    "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
+    "_include_feedback", "_export_fb_state",
+    # source-CDW validation state (Increments 2 & 3) — reset for new content
+    "recase_approved", "_recase_applied_set", "_recase_events",
+    "_source_col_map", "_source_type_map", "src_drop_selected",
+    "src_type_drop_selected", "src_type_realign_selected", "_src_realign_to",
+    "realign_types", "_source_audit_dirty", "skip_selected", "skip_expanded",
+    "_skip_gen", "wh_drop_selected",
+    "tm_drop_selected", "tm_realign_selected", "_tm_realign_to",
+    "_tm_target_full", "_tm_source_full", "_target_modeled_map",
+    "_source_case_durable", "_source_read_errors", "_source_type_errors",
+    "recase_target_approved", "tc_recase_selected", "tc_drop_selected",
+    "_tc_case_to", "skip_columns", "prune_tables",
+)
+
+
 def _load_team_choices(team: str) -> None:
     """Start a run with what this team decided before. Each choice is scoped to a table and
     column, so it only takes effect where that column turns up again, and the Source Audit and
@@ -1651,36 +1689,7 @@ if step == 0:
                            else ""))
                 st.session_state.assets = source_client().search_by_tags(
                     team_tags, types=["LIVEBOARD", "ANSWER", "LOGICAL_TABLE"], authors=_authors)
-            for key in ("picks", "selected_ids", "selected_asset_ids", "dep_info",
-                        "_resolved_key", "excluded",
-                        "_promo_id2name", "_promo_present", "obj_id_status",
-                        "table_alignment", "transformed_items", "import_results", "recon_report",
-                        "_rs_rows",
-                        # A fresh fetch is a new promotion. Without these, Git Operations kept
-                        # showing the previous run's "Import complete." and no import button.
-                        "import_phase", "import_core_results", "import_leaf_files",
-                        "import_leaf_errors", "import_core_failed", "merge_failed",
-                        # The sidebar's connection rows come from these. Left behind, a fetch
-                        # that finds nothing (e.g. an AD group that doesn't exist) still showed
-                        # the previous run's source connection.
-                        "_export_conn_names", "_selected_conn_names", "_selected_conn_err",
-                        "_sel_tables", "_sel_target_err",
-                        "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
-                        "_landed_col_map", "dropped_cascade_names",
-                        "dropped_vizs_count", "prune_summary",
-                        "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
-                        "_include_feedback", "_export_fb_state",
-                        # source-CDW validation state (Increments 2 & 3) — reset for new content
-                        "recase_approved", "_recase_applied_set", "_recase_events",
-                        "_source_col_map", "_source_type_map", "src_drop_selected",
-                        "src_type_drop_selected", "src_type_realign_selected", "_src_realign_to",
-                        "realign_types", "_source_audit_dirty", "skip_selected", "skip_expanded",
-                        "_skip_gen", "wh_drop_selected",
-                        "tm_drop_selected", "tm_realign_selected", "_tm_realign_to",
-                        "_tm_target_full", "_tm_source_full", "_target_modeled_map",
-                        "_source_case_durable", "_source_read_errors", "_source_type_errors",
-                        "recase_target_approved", "tc_recase_selected", "tc_drop_selected",
-                        "_tc_case_to", "skip_columns", "prune_tables"):
+            for key in ("picks", "selected_ids", "selected_asset_ids") + _PROMOTION_STATE:
                 st.session_state.pop(key, None)
             _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
         if _had_conns:
@@ -1790,6 +1799,13 @@ if step == 0:
         # re-calls when the picks actually change (not on every filter/sort rerun).
         sel_key = tuple(sorted(picks))
         if picks and st.session_state.get("_resolved_key") != sel_key:
+            # A different selection is a different promotion: drop what the last one left (its
+            # source read, drops, import, shares) and start again from the team's remembered
+            # choices, as a fresh fetch does. Reload straight away, in this same run, or the
+            # emptied choices would be saved over the team's.
+            for _k in _PROMOTION_STATE:
+                st.session_state.pop(_k, None)
+            _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
             with st.spinner("Resolving dependencies (models + tables)…"):
                 dep = source_client().resolve_promotion(leaf_picks, model_picks, table_picks)
             id2name = dict(name_by_id)
