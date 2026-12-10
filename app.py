@@ -673,7 +673,7 @@ _PROMOTION_STATE = (
     "_landed_col_map", "dropped_cascade_names",
     "dropped_vizs_count", "prune_summary",
     "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
-    "_include_feedback", "_export_fb_state",
+    "_include_feedback", "_export_fb_state", "_export_sel",
     # source-CDW validation state (Increments 2 & 3) — reset for new content
     "recase_approved", "_recase_applied_set", "_recase_events",
     "_source_col_map", "_source_type_map", "src_drop_selected",
@@ -1453,9 +1453,16 @@ def _prepare_bundle():
     # (Home / breadcrumb) does none of these, so the last stage is preserved.
     _objids_dirty = st.session_state.pop("_objids_dirty", False)
     _conn_dirty = st.session_state.pop("_conn_dirty", False)   # connection choices changed
+    # The promotion set this bundle was exported for. Select Assets can change it without
+    # changing the picks (Table handling, or a table ticked or unticked in the promotion set), and
+    # the old bundle then kept promoting the tables that were taken out, or left out the ones put
+    # back. Unknown (a bundle from before this was recorded) is not treated as changed.
+    _sel_sig = tuple(selected_ids)
+    _exp_sel = st.session_state.get("_export_sel")
+    _sel_changed = _exp_sel is not None and tuple(_exp_sel) != _sel_sig
     _need_export = ("transformed_items" not in st.session_state
                     or st.session_state.get("_export_fb_state") != _fb_state
-                    or _objids_dirty or _conn_dirty)
+                    or _objids_dirty or _conn_dirty or _sel_changed)
     if selected_ids and _need_export:
         # A new bundle hasn't been validated, whatever discarded the old one (a changed selection,
         # leaving Source Audit, a connection change). Several callers drop the bundle without
@@ -1661,6 +1668,7 @@ def _prepare_bundle():
             st.session_state.transformed_items = transformed_items
             st.session_state.warnings          = warnings
             st.session_state._export_fb_state  = _fb_state   # what feedback choice this export reflects
+            st.session_state._export_sel       = _sel_sig    # and what promotion set
             st.session_state.pop("_fb_previews", None)   # recompute feedback preview vs the fresh export
             # A connection with no target to point at would fail on import. Only claim that when the
             # target's list was actually read; otherwise say the check couldn't run.
