@@ -26,6 +26,7 @@ def _left_from_model_a():
         "dropped_cascade_names": {"a_fact::gone", "Gone"},
         "_rs_rows": [{"object": "a_fact", "principal": "someone", "status": "add"}],
         "import_results": [{"name": "a_fact", "status": "OK"}],
+        "_last_validate": {"ts": "2026-12-10T03:00:00", "files": [], "results": []},
     }
 
 
@@ -44,7 +45,7 @@ def test_a_new_selection_drops_what_the_last_promotion_left(tmp_path, monkeypatc
     p = _page(tmp_path, monkeypatch).run()
     assert p.state("_resolved_key") == ("m_b",), "model B was resolved"
     for k in ("_source_col_map", "_source_type_map", "dropped_cascade_names", "_rs_rows",
-              "import_results"):
+              "import_results", "_last_validate"):
         assert not p.state(k), f"{k} still holds model A's value"
     assert "a_fact::gone" not in (p.state("skip_columns") or set())
     assert "Read 29 source table(s)" not in p.texts()

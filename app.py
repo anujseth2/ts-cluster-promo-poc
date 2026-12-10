@@ -671,7 +671,10 @@ _PROMOTION_STATE = (
     "_sel_tables", "_sel_target_err",
     "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
     "_landed_col_map", "dropped_cascade_names",
-    "dropped_vizs_count", "prune_summary",
+    "dropped_vizs_count", "dropped_joins_count", "dropped_formula_names", "prune_summary",
+    # The last validation's run log: shown on TML Validation with its time, so a new promotion
+    # must not inherit the previous one's.
+    "_last_validate",
     "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
     "_include_feedback", "_export_fb_state", "_export_sel",
     # source-CDW validation state (Increments 2 & 3) — reset for new content
@@ -1472,7 +1475,14 @@ def _prepare_bundle():
         # leaving Source Audit, a connection change). Several callers drop the bundle without
         # clearing its validation, so clear it here rather than trusting each of them to.
         for _k in ("validation_errors", "validation_ok",
-                   "discovered_findings", "discovered_meta", "accepted_warnings"):
+                   "discovered_findings", "discovered_meta", "accepted_warnings",
+                   "_last_validate"):
+            st.session_state.pop(_k, None)
+        # The drop counters describe the bundle. This export rebuilds it from the source and
+        # re-applies every drop still chosen, so they start again here: a column put back, or a
+        # one-off drop the rebuild doesn't repeat, no longer counts in "removed in total".
+        for _k in ("dropped_cascade_names", "dropped_cols_count", "dropped_vizs_count",
+                   "dropped_joins_count", "dropped_formula_names"):
             st.session_state.pop(_k, None)
         if "transformed_items" in st.session_state:
             for _k in ("pr_url", "import_phase",
@@ -2637,9 +2647,21 @@ elif step == 2:
         with _sh:
             st.markdown("**Source warehouse audit**")
             if st.session_state.get("_source_col_map"):
-                st.caption(f"✅ Read {len(st.session_state['_source_col_map'])} source table(s). "
-                           "Absent columns and type drift are flagged below — nothing changes until "
-                           "you approve and apply. Casing is handled by the recasing panel below.")
+                # Counted against THIS promotion's tables, not the read as it was taken: Select
+                # Assets can change the promotion set after a read, and the bare count then
+                # described a different set of tables.
+                _promo_t = set(_source_table_coords())
+                _read_t = {str(t).strip().lower() for t in st.session_state["_source_col_map"]}
+                _n_here = len(_promo_t & _read_t) if _promo_t else len(_read_t)
+                _unread = len(_promo_t - _read_t) if _promo_t else 0
+                st.caption(f"✅ Read {_n_here}"
+                           + (f" of this promotion's {len(_promo_t)}" if _promo_t else "")
+                           + " source table(s)."
+                           + (f" Not in the last read: {_unread} table(s). Read again to check them."
+                              if _unread and not _source_read_problems() else "")
+                           + " Absent columns and type drift are flagged below — nothing changes "
+                           "until you approve and apply. Casing is handled by the recasing panel "
+                           "below.")
             else:
                 st.caption("Read the **source** warehouse to check the promoted TML against it: "
                            "columns the source no longer has, type drift, and casing. Everything is "
@@ -6518,7 +6540,12 @@ elif step == 5:
                     "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
                     "Group or user": reshare.KIND.get(r["ptype"], ""),
                     "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
-                    use_container_width=True, hide_index=True)
+                    use_container_width=True, hide_index=True,
+                    # Group names run long and differ only near the end (...-DEV-... against
+                    # ...-TEST-...), so both name columns get room instead of an even share.
+                    column_config={
+                        "Share with": st.column_config.TextColumn(width="large"),
+                        f"Name on {_src_c}": st.column_config.TextColumn(width="large")})
                 if _n.get(reshare.MISSING):
                     st.warning("Some groups or users don't exist on the target, so they were not "
                                "shared. If a group has a different name there, share it by hand "
