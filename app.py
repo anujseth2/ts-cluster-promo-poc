@@ -723,9 +723,52 @@ def _remember_choices(team: str) -> None:
         st.session_state._choices_saved = snap
 
 
+def _choices_here(ch: dict) -> dict:
+    """The team's remembered choices on THIS promotion's tables, in the remembered shape. The
+    team's choices cover every model it has promoted; the rest change nothing in this run."""
+    ch = ch or {}
+    out = {"drop_columns": sorted(_on_promotion_tables(ch.get("drop_columns")))}
+    for k in ("realign_types", "recase_source", "recase_target"):
+        d = ch.get(k) or {}
+        here = _on_promotion_tables(d)
+        out[k] = {kk: v for kk, v in d.items() if str(kk) in here}
+    return out
+
+
+def _forget_choices_here() -> None:
+    """Forget every choice on this promotion's tables, remembered or made in this run, and keep
+    the team's choices for its other models' tables. Forgetting the whole team's record from one
+    promotion would undo decisions taken for models this run never showed."""
+    for name in ("skip_columns", "dropped_col_names", "recase_approved"):
+        cur = st.session_state.get(name)
+        if cur:
+            st.session_state[name] = {str(x) for x in cur} - _on_promotion_tables(cur)
+    for name in ("realign_types", "recase_target_approved"):
+        cur = st.session_state.get(name)
+        if cur:
+            gone = _on_promotion_tables(cur)
+            st.session_state[name] = {k: v for k, v in cur.items() if str(k) not in gone}
+    tables = _promotion_tables()
+    dur = st.session_state.get("_source_case_durable")
+    if dur and tables:
+        st.session_state._source_case_durable = {
+            t: v for t, v in dur.items() if str(t).strip().lower() not in tables}
+    else:
+        st.session_state.pop("_source_case_durable", None)
+    st.session_state.pop("prune_tables", None)     # session only (D7), never remembered
+    rem = st.session_state.get("_choices_remembered") or {}
+    here = _choices_here(rem)
+    st.session_state._choices_remembered = {
+        "drop_columns": [x for x in rem.get("drop_columns") or []
+                         if x not in set(here["drop_columns"])],
+        **{k: {kk: v for kk, v in (rem.get(k) or {}).items() if kk not in here[k]}
+           for k in ("realign_types", "recase_source", "recase_target")}}
+
+
 def _remembered_panel(where: str) -> None:
-    """Say which of the team's earlier choices this run started with, and offer to forget them."""
-    ch = st.session_state.get("_choices_remembered") or {}
+    """Say which of the team's earlier choices this run started with, and offer to forget them.
+    Only the ones on this promotion's tables: the others change nothing here."""
+    ch = _choices_here(st.session_state.get("_choices_remembered"))
     lines = team_choices.describe(ch)
     if not lines:
         return
@@ -736,17 +779,16 @@ def _remembered_panel(where: str) -> None:
     with st.expander(f"Applied from this team's earlier runs: {len(lines)} choice(s)",
                      expanded=bool(keys)):
         st.caption("Made and approved in an earlier run of this team's content, so this run didn't "
-                   "ask again. Each one only applies where that table and column turn up.")
+                   "ask again. Only the ones on this promotion's tables are listed.")
         for _ln in lines:
             st.markdown(f"- {_ln}")
         if keys:
             st.warning("\n\n".join(keys) + "\n\nTo keep one, use **Put back** under **Skip specific "
                        "columns** on TML Validation, or forget all of these below.")
-        if st.button("Forget these and start fresh", key=f"forget_choices_{where}"):
-            for _k in ("skip_columns", "dropped_col_names", "prune_tables", "realign_types",
-                       "recase_target_approved", "recase_approved", "_source_case_durable"):
-                st.session_state.pop(_k, None)
-            st.session_state._choices_remembered = team_choices.empty()
+        if st.button("Forget these and start fresh", key=f"forget_choices_{where}",
+                     help="Forgets the choices listed here for the whole team. The team's choices "
+                          "for tables this promotion doesn't include are kept."):
+            _forget_choices_here()
             st.session_state._conn_dirty = True   # rebuild the bundle without them
             st.rerun()
 
