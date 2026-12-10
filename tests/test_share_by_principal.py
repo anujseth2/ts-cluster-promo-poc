@@ -187,3 +187,35 @@ def test_quiet_while_there_is_something_to_do_or_just_done(tmp_path, monkeypatch
     added = [dict(r, status="added") for r in PACKAGE if r["status"] == rs.ALREADY]
     p = _results_page(tmp_path / "done", monkeypatch, PACKAGE, _rs_added=added)
     assert p.at.success and "Nothing" not in _infos(p), "the success message says it already"
+
+
+# ── the tick box for a group found under its target-cluster name ─────────────────────────────────
+# It ended in "· N object(s)" whatever the case, which read as object-by-object sharing. A group
+# gets exactly the objects its source group has, so the line counts only when that is part of the
+# package.
+_REN = "rs_ren::TEAM-DEV-ANALYST::TEAM-TEST-ANALYST"
+
+
+def _ren(obj, status=rs.RENAMED):
+    return _row(obj, "TEAM-DEV-ANALYST", status, renamed_to="TEAM-TEST-ANALYST")
+
+
+def test_a_group_on_the_whole_package_is_offered_without_a_count(tmp_path, monkeypatch):
+    p = _results_page(tmp_path, monkeypatch, [_ren(o) for o in OBJECTS])
+    assert p.checkbox(_REN).label == \
+        "Share with `TEAM-TEST-ANALYST`  ·  shared on source with `TEAM-DEV-ANALYST`"
+
+
+def test_still_no_count_when_the_target_group_already_has_some_of_it(tmp_path, monkeypatch):
+    rows = [_ren(o, rs.ALREADY) for o in OBJECTS[:2]] + [_ren(o) for o in OBJECTS[2:]]
+    p = _results_page(tmp_path, monkeypatch, rows)
+    assert "object" not in p.checkbox(_REN).label
+
+
+def test_a_group_on_part_of_the_package_says_which_part(tmp_path, monkeypatch):
+    rows = [_ren(o) for o in OBJECTS[:2]] + [_row(o, "u2002", rs.ALREADY, ptype="USER")
+                                              for o in OBJECTS]
+    p = _results_page(tmp_path, monkeypatch, rows)
+    assert p.checkbox(_REN).label == (
+        "Share with `TEAM-TEST-ANALYST` on 2 of the 4 objects  ·  shared on source with "
+        "`TEAM-DEV-ANALYST` on those 2 only")

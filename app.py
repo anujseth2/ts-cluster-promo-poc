@@ -6655,9 +6655,17 @@ elif step == 5:
                                f"{_src_c}, but a group with the {_tgt_c} name does. Nothing is "
                                f"shared with them unless you tick it: check that the {_tgt_c} "
                                "group is meant to get this content.")
+                    # A group gets the objects its source-cluster group has, never more, so the
+                    # line counts objects only when that is part of the package, not all of it.
+                    _pkg_n = len(success)
                     for _s, _t, _c in _offers:
-                        if st.checkbox(f"Share with `{_t}`  ·  shared on {_src_c} with `{_s}`  ·  "
-                                       f"{_c} object(s)", value=False, key=f"rs_ren::{_s}::{_t}"):
+                        _on = reshare.objects_with(_rs_rows, "USER_GROUP", _s)
+                        _part = _on < _pkg_n
+                        if st.checkbox(f"Share with `{_t}`"
+                                       + (f" on {_on} of the {_pkg_n} objects" if _part else "")
+                                       + f"  ·  shared on {_src_c} with `{_s}`"
+                                       + (f" on those {_on} only" if _part else ""),
+                                       value=False, key=f"rs_ren::{_s}::{_t}"):
                             _take.append((_s, _t))
                 _pending = [{**r, "status": reshare.ADD} for r in _rs_rows
                             if r["status"] == reshare.ADD

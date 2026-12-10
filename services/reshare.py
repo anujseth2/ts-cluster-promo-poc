@@ -79,6 +79,12 @@ def name_on_target(row):
     return None if row["status"] == MISSING else target_name(row)
 
 
+def objects_with(rows, ptype, principal):
+    """How many distinct objects of the package the source shares with this group or user."""
+    return len({r["object"] for r in rows
+                if r.get("ptype") == ptype and r["principal"].lower() == principal.lower()})
+
+
 def rename_offers(rows):
     """[(source group, target group, objects)] for the renamed groups still awaiting a decision."""
     n = {}
