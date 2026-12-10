@@ -74,6 +74,11 @@ def target_name(row):
     return row.get("target_principal") or row["principal"]
 
 
+def name_on_target(row):
+    """The name the row's group or user has on the target, or None when it isn't there."""
+    return None if row["status"] == MISSING else target_name(row)
+
+
 def rename_offers(rows):
     """[(source group, target group, objects)] for the renamed groups still awaiting a decision."""
     n = {}
@@ -199,6 +204,70 @@ def summary(rows):
         k = r["status"].split(":", 1)[0]
         n[k] = n.get(k, 0) + 1
     return n
+
+
+# How a group or user stands across the whole promoted package, worst first. The package is shared
+# as a whole, so each group or user is told once: one still to share on a single object is "to
+# share", even when every other object already has it.
+_STANDING = {"failed": 0, "not confirmed": 1, ADD: 2, RENAMED: 3, MISSING: 4,
+             "added": 5, ALREADY: 5, OWNER: 5}
+STANDINGS = ("failed", "not confirmed", "to share", "renamed", "missing", "has access")
+
+
+def who(rows):
+    """{standing: [{"name", "ptype", "levels", "objects"}]}, one entry per distinct group or user,
+    filed under the worst standing any of its rows has. The name is the one it has on the target;
+    levels are the access words ("view", "edit") of the rows that set its standing, and objects how
+    many of those rows there are. Rows with no group or user (an object that couldn't be read) are
+    left out. Standings come in STANDINGS order, groups before users, each sorted by name."""
+    best = {}
+    for r in rows:
+        rank = _STANDING.get(r["status"].split(":", 1)[0])
+        if not r.get("ptype") or rank is None:
+            continue
+        key = (r["ptype"], target_name(r).lower())
+        e = best.get(key)
+        if e is None or rank < e["rank"]:
+            e = best[key] = {"rank": rank, "name": target_name(r), "ptype": r["ptype"],
+                             "levels": set(), "objects": 0}
+        if rank == e["rank"]:
+            e["levels"].add(r["level"])
+            e["objects"] += 1
+    out = {}
+    for e in sorted(best.values(), key=lambda e: (e["rank"], e["ptype"] != "USER_GROUP",
+                                                  e["name"].lower())):
+        out.setdefault(STANDINGS[e["rank"]], []).append({
+            "name": e["name"], "ptype": e["ptype"], "objects": e["objects"],
+            "levels": [WORD[lv] for lv in sorted(e["levels"], key=LEVEL.get) if lv in WORD]})
+    return out
+
+
+def shared_now(rows):
+    """The who() entries for the groups and users a share just reached (rows marked "added")."""
+    return who([r for r in rows if r["status"] == "added"]).get("has access", [])
+
+
+def names_line(entries, levels=False):
+    """'2 groups: `A`, `B` · 1 user: `x`', groups first. With levels each name carries its access,
+    '`A` (edit)'."""
+    parts = []
+    for ptype in ("USER_GROUP", "USER"):
+        es = [e for e in entries if e["ptype"] == ptype]
+        if es:
+            names = ", ".join(f"`{e['name']}`" + (f" ({', '.join(e['levels'])})"
+                                                  if levels and e["levels"] else "") for e in es)
+            parts.append(f"{len(es)} {KIND[ptype]}{'' if len(es) == 1 else 's'}: {names}")
+    return " · ".join(parts)
+
+
+def count_words(entries):
+    """'1 group and 2 users', '3 groups', '1 user'."""
+    bits = []
+    for ptype in ("USER_GROUP", "USER"):
+        n = sum(1 for e in entries if e["ptype"] == ptype)
+        if n:
+            bits.append(f"{n} {KIND[ptype]}{'' if n == 1 else 's'}")
+    return " and ".join(bits)
 
 
 def problems(rows):

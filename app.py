@@ -660,6 +660,7 @@ _PROMOTION_STATE = (
     "_promo_id2name", "_promo_present", "obj_id_status",
     "table_alignment", "transformed_items", "import_results", "recon_report",
     "_rs_rows",
+    "_rs_added",
     # A fresh fetch is a new promotion. Without these, Git Operations kept
     # showing the previous run's "Import complete." and no import button.
     "import_phase", "import_core_results", "import_leaf_files",
@@ -5508,7 +5509,7 @@ elif step == 4:
         if st.session_state.get("_import_bundle_sig") not in (None, _bundle_sig):
             for _k in ("import_phase", "import_core_results", "import_leaf_files",
                        "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
-                       "import_results", "recon_report", "_rs_rows", "_import_bundle_sig"):
+                       "import_results", "recon_report", "_rs_rows", "_rs_added", "_import_bundle_sig"):
                 st.session_state.pop(_k, None)
 
         if _nochange and st.session_state.get("_merged_bundle_sig") == _bundle_sig:
@@ -5647,6 +5648,7 @@ elif step == 4:
                         st.session_state.dropped_vizs_count = st.session_state.get("dropped_vizs_count", 0) + dropped_v
                     st.session_state.pop("recon_report", None)   # re-verify against target for this run
                     st.session_state.pop("_rs_rows", None)
+                    st.session_state.pop("_rs_added", None)
                     st.session_state.import_phase = "complete"
                     st.rerun()
 
@@ -6026,6 +6028,7 @@ elif step == 4:
                         st.session_state.import_results = core_results + leaf_results
                         st.session_state.pop("recon_report", None)   # re-verify against target for this run
                         st.session_state.pop("_rs_rows", None)
+                        st.session_state.pop("_rs_added", None)
                         st.session_state.import_phase = "complete"
                         st.rerun()
 
@@ -6581,31 +6584,53 @@ elif step == 5:
             else:
                 import pandas as pd
                 _n = reshare.summary(_rs_rows)
-                _bits = [f"**{v}** {k}" for k, v in _n.items()]
+                _src_c, _tgt_c = _direction()
+                # The package is shared as a whole, so the summary names each group and user once,
+                # under how it stands across every promoted object. A count of object-by-object
+                # rows ("67 not on the target") read as 67 of something and told nobody who.
+                _label = {"failed": "Did not go through", "not confirmed": "Sent, not confirmed",
+                          "to share": "Will be shared with",
+                          "renamed": f"Found under their {_tgt_c} name, shared only if ticked below",
+                          "missing": f"Not on {_tgt_c}, so not shared",
+                          "has access": "Already have access"}
+                _lines = [f"**{_label[k]}** · " + reshare.names_line(v, levels=(k == "to share"))
+                          for k, v in reshare.who(_rs_rows).items()]
+                _gaps = [r for r in _rs_rows if not r.get("ptype")]
+                if _gaps:
+                    _lines.append("**Not checked** · " + ", ".join(
+                        f"`{r['object']}` ({r['status']})" for r in _gaps))
                 with _rcol2:
-                    st.markdown(" · ".join(_bits))
+                    st.markdown("  \n".join(_lines))
+                _done = reshare.shared_now(st.session_state.get("_rs_added") or [])
+                if _done:
+                    st.success(f"**Shared the package on {_tgt_c}** with "
+                               + reshare.names_line(_done, levels=True)
+                               + f". Each has the access it has on {_src_c}, confirmed by reading "
+                                 f"{_tgt_c} back.")
                 # Access and Status sit next to the object, so what happened stays in view when the
                 # wide name columns push the table past the window and it scrolls sideways.
-                _src_c, _tgt_c = _direction()
-                _any_ren = any(r.get("target_principal") for r in _rs_rows)
-                _share_names = [reshare.target_name(r) or "" for r in _rs_rows]
-                _src_names = [r["principal"] for r in _rs_rows if r.get("target_principal")]
+                # Both names, always filled: who it is shared with on the source, and who gets it on
+                # the target (the same name, a group's target-cluster name, or "not on <target>").
+                # A target-name column beside a source-name column filled only for renamed groups
+                # read as "this user is unknown on the source".
+                _on_src = [r["principal"] or "—" for r in _rs_rows]
+                _on_tgt = [("—" if not r.get("ptype") else
+                            reshare.name_on_target(r) or f"not on {_tgt_c}") for r in _rs_rows]
                 st.dataframe(_sno(pd.DataFrame([{
                     "Object": r["object"],
                     "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
-                    "Share with": reshare.target_name(r) or "—",
-                    **({f"Name on {_src_c}": (r["principal"] if r.get("target_principal")
-                                              else "")} if _any_ren else {}),
+                    f"Name on {_src_c}": _s, f"Name on {_tgt_c}": _t,
                     "Group or user": reshare.KIND.get(r["ptype"], ""),
-                    "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
+                    "Why": r["why"], "Type": r["kind"]}
+                    for r, _s, _t in zip(_rs_rows, _on_src, _on_tgt)])),
                     use_container_width=True, hide_index=True,
                     # Group names run long and differ only in the middle (...-DEV-... against
                     # ...-TEST-...), so each name column is as wide as its longest name.
                     column_config={
-                        "Share with": st.column_config.TextColumn(
-                            width=reshare.name_width(_share_names, st.__version__)),
                         f"Name on {_src_c}": st.column_config.TextColumn(
-                            width=reshare.name_width(_src_names, st.__version__))})
+                            width=reshare.name_width(_on_src, st.__version__)),
+                        f"Name on {_tgt_c}": st.column_config.TextColumn(
+                            width=reshare.name_width(_on_tgt, st.__version__))})
                 _bad = reshare.problems(_rs_rows)
                 if _bad:
                     _nf, _nc = _n.get("failed", 0), _n.get("not confirmed", 0)
@@ -6617,9 +6642,9 @@ elif step == 5:
                         + "Nothing was removed or lowered. Press **Check again** to re-read the "
                           "target; anything still missing is offered again.")
                 if _n.get(reshare.MISSING):
-                    st.warning("Some groups or users don't exist on the target, so they were not "
-                               "shared. If a group has a different name there, share it by hand "
-                               "or create it, then check again.")
+                    st.warning(f"If a group or user that isn't on {_tgt_c} goes by a different "
+                               "name there, share it by hand or create it, then press Check "
+                               "again.")
                 # Groups found only under the target cluster's name: listed for a decision, never
                 # shared by default, since a test group can hold different people on purpose.
                 _offers = reshare.rename_offers(_rs_rows)
@@ -6634,12 +6659,20 @@ elif step == 5:
                         if st.checkbox(f"Share with `{_t}`  ·  shared on {_src_c} with `{_s}`  ·  "
                                        f"{_c} object(s)", value=False, key=f"rs_ren::{_s}::{_t}"):
                             _take.append((_s, _t))
-                _todo = _n.get(reshare.ADD, 0) + sum(c for s, t, c in _offers if (s, t) in _take)
-                if _todo and st.button(f"Add {_todo} share(s) on the target", type="primary",
-                                       key="rs_apply"):
+                _pending = [{**r, "status": reshare.ADD} for r in _rs_rows
+                            if r["status"] == reshare.ADD
+                            or (r["status"] == reshare.RENAMED
+                                and (r["principal"], r.get("target_principal")) in _take)]
+                _to = reshare.who(_pending).get("to share", [])
+                if _to and st.button(f"Share the package with {reshare.count_words(_to)} on "
+                                     f"{_tgt_c}", type="primary", key="rs_apply"):
                     reshare.accept_renames(_rs_rows, _take)
                     with st.spinner("Sharing on the target…"):
                         reshare.apply(target_client(), _rs_rows)
+                    # Kept for the success message, across Check again and a second share (a group
+                    # ticked later), until the next import.
+                    st.session_state._rs_added = (st.session_state.get("_rs_added") or []) + [
+                        dict(r) for r in _rs_rows if r["status"] == "added"]
                     try:
                         import datetime as _dt
                         (Path(__file__).parent / "logs").mkdir(exist_ok=True)
