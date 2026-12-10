@@ -663,7 +663,7 @@ _PROMOTION_STATE = (
     # A fresh fetch is a new promotion. Without these, Git Operations kept
     # showing the previous run's "Import complete." and no import button.
     "import_phase", "import_core_results", "import_leaf_files",
-    "import_leaf_errors", "import_core_failed", "merge_failed",
+    "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
     # The sidebar's connection rows come from these. Left behind, a fetch
     # that finds nothing (e.g. an AD group that doesn't exist) still showed
     # the previous run's source connection.
@@ -5409,6 +5409,18 @@ elif step == 4:
         _unchanged = len(_new_files) - len(_added) - len(_changed)
         _nochange  = (_main_files is not None and not _added and not _changed)
         st.session_state._git_nochange = _nochange
+        import hashlib
+        _bundle_sig = hashlib.md5(
+            "\n".join(sorted(it.get("edoc", "") for it in filtered_items)).encode()).hexdigest()
+        # The import on record belongs to the bundle it imported. Change the bundle afterwards (a
+        # column skipped on TML Validation) and that import says nothing about this one: without
+        # this, Git Operations showed the previous run's "Import complete.", no import button, and
+        # a Next that opened the previous run's results.
+        if st.session_state.get("_import_bundle_sig") not in (None, _bundle_sig):
+            for _k in ("import_phase", "import_core_results", "import_leaf_files",
+                       "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
+                       "import_results", "recon_report", "_rs_rows", "_import_bundle_sig"):
+                st.session_state.pop(_k, None)
 
         if _nochange:
             # Say WHEN they landed. "Nothing to commit" on its own reads like a failure, when the
@@ -5432,9 +5444,7 @@ elif step == 4:
                 st.markdown(f"-  🆕 `{_p}`")
             for _p in _changed:
                 st.markdown(f"-  ✏️ `{_p}`")
-            import hashlib
-            _pr_sig = hashlib.md5(
-                "\n".join(sorted(it.get("edoc", "") for it in filtered_items)).encode()).hexdigest()
+            _pr_sig = _bundle_sig
             # Commit only when the bundle CHANGED since the last commit (content signature), so a
             # rerun doesn't re-commit, but going back to fix a column and returning updates the PR.
             if "pr_url" not in st.session_state or st.session_state.get("_pr_bundle_sig") != _pr_sig:
@@ -5797,6 +5807,7 @@ elif step == 4:
                     _import_branch = gc.MAIN_BRANCH if _nochange else gc.DEV_BRANCH
                     for _k in ("import_results", "import_core_failed", "merge_failed"):
                         st.session_state.pop(_k, None)
+                    st.session_state._import_bundle_sig = _bundle_sig
 
                     # Feedback REPLACE (opt-in): free each existing target model's obj_id BEFORE import
                     # so the import creates a fresh model (clean feedback). Deps are re-pointed and the
