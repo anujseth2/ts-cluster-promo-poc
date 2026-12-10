@@ -4,14 +4,14 @@ On TML Validation, once a dry run has found what stands in the way, one action a
 the operator ticked: the target clean-up ("What the target holds", run by
 target_cascade.run_plan), then the bundle changes (realign, recase, drop, prune), then one
 VALIDATE_ONLY of the resulting bundle. GSK decision D6 (2026-11-26): one validation after the
-combined apply, the plain validate both earlier apply paths ran, not the multi-pass dry run, so
-Next still needs "Validate against target".
+combined apply, the plain validate both earlier apply paths ran, not the multi-pass dry run.
+Next follows whichever of the two ran last (next_unlocked).
 
 Everything here works on a plain mapping, so the page passes st.session_state and the tests pass
 a dict. No Streamlit import.
 """
 from services.import_diagnostics import (
-    drop_columns, prune_tables_whole, realign_column_types, recase_columns)
+    blocking, drop_columns, prune_tables_whole, realign_column_types, recase_columns)
 from services.target_cascade import planned_names, stale_after_apply
 
 # The dry run's result. Cleared together: an accepted warning from an old dry run must not sit
@@ -33,6 +33,21 @@ GITOPS_DEP_KEYS = ("_tgt_dep_rows", "tgt_dep_selected")
 # Confirmations of a target plan. Keyed "<prefix>::<plan signature>", so a changed plan gets an
 # empty box.
 CONFIRM_PREFIXES = ("apply_all_del_confirm", "apply_all_jk_ack", "blk_del_confirm", "blk_jk_ack")
+
+
+def next_unlocked(state):
+    """Whether Next on TML Validation is open: the latest validation, whichever action ran it,
+    has nothing blocking. Any blocking result, a failed request, or no validation yet keeps it
+    locked, so a promotion never moves on past something the target refused.
+
+    "Validate against target" leaves discovered_meta; the combined apply removes it and leaves
+    validation_ok / validation_errors, as the single-pass applies do."""
+    meta = state.get("discovered_meta")
+    if meta is not None:
+        if meta.get("reason") == "request_failed":
+            return False
+        return not blocking(state.get("discovered_findings") or [])
+    return "validation_ok" in state and not state.get("validation_errors")
 
 
 def collect_ticks(state, fml_drop, dang_drop, tbl_drop):

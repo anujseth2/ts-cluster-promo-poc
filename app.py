@@ -25,7 +25,7 @@ from services.tml_transformer import (
 )
 from services.resolution_apply import (
     CLEANUP_CACHE_KEYS, record_drop, recase_map, collect_ticks, bundle_part, remember, settle,
-    is_empty,
+    is_empty, next_unlocked,
 )
 from services.import_diagnostics import (
     classify_import_errors, drop_columns, silent_drop_findings, column_dependents, column_usage,
@@ -3469,6 +3469,10 @@ elif step == 3:
             if _found:
                 if not st.session_state.get("validation_errors"):
                     st.session_state.validation_errors = [{"name": "(probe)", "status": "ERROR", "error": ""}]
+            elif _reason == "request_failed":
+                # Nothing found because nothing was asked: not a pass. Next stays locked too.
+                st.session_state.validation_errors = []
+                st.session_state.pop("validation_ok", None)
             else:
                 st.session_state.validation_errors = []   # clean -> Stage-2 hidden, "passed" shows
                 st.session_state.validation_ok = ["(discovered clean)"]
@@ -5381,8 +5385,12 @@ elif step == 3:
                 msg += f" {leaves} liveboard/answer(s) will import after."
             st.success(msg)
 
-    _nav(3, can_next="discovered_meta" in st.session_state,
-          next_hint="Validate against the target to continue")
+    _nav(3, can_next=next_unlocked(st.session_state),
+          next_hint=("Resolve what the validation found and re-validate to continue"
+                     if ("discovered_meta" in st.session_state
+                         or "validation_ok" in st.session_state
+                         or st.session_state.get("validation_errors"))
+                     else "Validate against the target to continue"))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
