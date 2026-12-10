@@ -66,28 +66,35 @@ class GitClient:
 
     # ── PR management ─────────────────────────────────────────────────────────
 
+    @staticmethod
+    def pr_text(team: str, commit_sha: str):
+        """The title and body of the dev → main PR for this export."""
+        title = f"[{team}] Cross-cluster TML promotion (source → target)"
+        body = (
+            f"Automated TML export for team **{team}**.\n\n"
+            "Data-layer remap applied: connection / db / schema → target cluster. "
+            "Object names and obj_ids are preserved.\n\n"
+            f"Commit: `{commit_sha}`\n\n"
+            "Review the TML files below before merging."
+        )
+        return title, body
+
     def create_pr(self, team: str, commit_sha: str) -> str:
         """
         Open a PR from dev → main. Returns the PR URL.
-        Re-uses an existing open PR if one already exists.
+        Re-uses an existing open PR if one already exists, and gives it this export's title and
+        body: dev is force-pointed at each export, so the open PR carries whichever team
+        exported last, and the squash commit on main takes the PR's title.
         """
-        # Check for open PR already
+        title, body = self.pr_text(team, commit_sha)
         for pr in self._repo.get_pulls(state="open", base=self.MAIN_BRANCH,
                                         head=self.DEV_BRANCH):
+            if pr.title != title or (pr.body or "") != body:
+                pr.edit(title=title, body=body)
             return pr.html_url
 
-        pr = self._repo.create_pull(
-            title=f"[{team}] Cross-cluster TML promotion (source → target)",
-            body=(
-                f"Automated TML export for team **{team}**.\n\n"
-                "Data-layer remap applied: connection / db / schema → target cluster. "
-                "Object names and obj_ids are preserved.\n\n"
-                f"Commit: `{commit_sha}`\n\n"
-                "Review the TML files below before merging."
-            ),
-            head=self.DEV_BRANCH,
-            base=self.MAIN_BRANCH,
-        )
+        pr = self._repo.create_pull(title=title, body=body,
+                                    head=self.DEV_BRANCH, base=self.MAIN_BRANCH)
         return pr.html_url
 
     def get_open_pr(self) -> Optional[object]:
