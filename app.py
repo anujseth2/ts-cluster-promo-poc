@@ -6664,6 +6664,14 @@ elif step == 5:
                             or (r["status"] == reshare.RENAMED
                                 and (r["principal"], r.get("target_principal")) in _take)]
                 _to = reshare.who(_pending).get("to share", [])
+                # No button means nothing is left to share, which the page has to say: after a
+                # re-promotion updates objects in place they keep their shares, and an empty space
+                # where the button was read as "the sharing options are gone". Not said while a
+                # renamed group waits for a tick, a share failed, or a share just succeeded.
+                if not _to and not _offers and not _bad and not _done:
+                    st.info(f"Nothing left to share: every group and user that exists on {_tgt_c} "
+                            "already has access." if reshare.who(_rs_rows).get("has access") else
+                            f"Nothing to share: none of these groups or users exist on {_tgt_c}.")
                 if _to and st.button(f"Share the package with {reshare.count_words(_to)} on "
                                      f"{_tgt_c}", type="primary", key="rs_apply"):
                     reshare.accept_renames(_rs_rows, _take)

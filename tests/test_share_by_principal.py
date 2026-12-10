@@ -152,3 +152,38 @@ def test_after_sharing_a_message_names_who_got_access(tmp_path, monkeypatch):
     assert "**Already have access** · 1 group: `TEAM-TEST-ANALYST` · 2 users: `u1001`, " \
            "`u2002`" in _summary(p)
     assert p.button(key="rs_apply") is None
+
+
+# ── nothing left to share ────────────────────────────────────────────────────────────────────────
+# A re-promotion updates the objects in place and they keep their shares, so the button often has
+# nothing to do. Before, the page then showed no button and no word, which read as "the sharing
+# options are gone".
+def _infos(p):
+    return " ".join(e.value for e in p.at.info)
+
+
+def test_says_nothing_is_left_to_share_when_everyone_on_the_target_has_access(tmp_path,
+                                                                               monkeypatch):
+    p = _results_page(tmp_path, monkeypatch, PACKAGE)
+    assert "Nothing left to share: every group and user that exists on target already has " \
+           "access." in _infos(p)
+    assert p.button(key="rs_apply") is None
+
+
+def test_says_so_when_nobody_exists_on_the_target(tmp_path, monkeypatch):
+    rows = [_row(o, "OTHER-DEV-ANALYST", rs.MISSING) for o in OBJECTS]
+    p = _results_page(tmp_path, monkeypatch, rows)
+    assert "Nothing to share: none of these groups or users exist on target." in _infos(p)
+
+
+def test_quiet_while_there_is_something_to_do_or_just_done(tmp_path, monkeypatch):
+    to_share = PACKAGE + [_row("fact_sales", "NEW-TEST-GROUP", rs.ADD)]
+    renamed = PACKAGE + [_row("fact_sales", "X-DEV-ANALYST", rs.RENAMED,
+                              renamed_to="X-TEST-ANALYST")]
+    failed = PACKAGE + [_row("fact_sales", "NEW-TEST-GROUP", "failed: HTTP 500: boom")]
+    for rows in (to_share, renamed, failed):
+        p = _results_page(tmp_path / str(len(rows)) / rows[-1]["status"][:6], monkeypatch, rows)
+        assert "Nothing" not in _infos(p), rows[-1]["status"]
+    added = [dict(r, status="added") for r in PACKAGE if r["status"] == rs.ALREADY]
+    p = _results_page(tmp_path / "done", monkeypatch, PACKAGE, _rs_added=added)
+    assert p.at.success and "Nothing" not in _infos(p), "the success message says it already"
