@@ -869,19 +869,23 @@ def _promotion_tables() -> set:
                                           for t in (st.session_state.get("prune_tables") or ())}
 
 
-def _drops_here() -> set:
-    """The dropped columns (`table::col`) on THIS promotion's tables.
+def _on_promotion_tables(cols) -> set:
+    """The columns (`table::col`) that sit on THIS promotion's tables; a bare name is kept.
 
-    dropped_col_names also carries the team's remembered drops for every other model it has
-    promoted, so reading it whole made a 5-table promotion report another model's 12 drops and
-    scan (and offer to clean up) that other model's objects on the target. With no export to
-    scope by, everything is kept: a scan that looks at too much is safe, one that looks at
-    nothing reads as "nothing depends on it"."""
-    drops = {str(x) for x in (st.session_state.get("dropped_col_names") or set())}
+    The team's remembered choices cover every model it has promoted, so read whole they made a
+    5-table promotion report another model's 12 drops and scan (and offer to clean up) that
+    other model's objects on the target. With no export to scope by, everything is kept: a scan
+    that looks at too much is safe, one that looks at nothing reads as "nothing depends on it"."""
+    cols = {str(x) for x in (cols or ())}
     tables = _promotion_tables()
     if not tables:
-        return drops
-    return {d for d in drops if "::" not in d or d.split("::")[0].strip().lower() in tables}
+        return cols
+    return {d for d in cols if "::" not in d or d.split("::")[0].strip().lower() in tables}
+
+
+def _drops_here() -> set:
+    """The dropped columns (`table::col`) on THIS promotion's tables."""
+    return _on_promotion_tables(st.session_state.get("dropped_col_names"))
 
 
 def _gop_qualified():
@@ -3095,7 +3099,9 @@ elif step == 3:
             # headers: left-aligned natively (a button label is centred and resists restyling) and
             # its own key holds the open/closed state across the reruns that ticking causes, so it
             # never snaps shut mid-selection the way an expander's `expanded` argument does.
-            _left = sorted(st.session_state.get("skip_columns") or set())
+            # Only this promotion's tables: a remembered drop on a table it doesn't include
+            # changes nothing here, so there is nothing to put back.
+            _left = sorted(_on_promotion_tables(st.session_state.get("skip_columns")))
             _sec_hdr = (f"**Skip specific columns**  ·  {len(_tbl_cols)} table(s)"
                         + (f"  ·  {len(_left)} left out" if _left else "")
                         + (f"  ·  {len(_skip_sel)} ticked" if _skip_sel else ""))
@@ -3107,6 +3113,8 @@ elif step == 3:
             # only way to bring one back was to forget every remembered choice at once.
             if _left:
                 st.markdown(f"**Left out of this promotion:** {len(_left)} column(s)")
+                st.caption("Putting a column back brings it back for the whole team: every model "
+                           "this team promotes on that table gets it again.")
                 for _lk in _left:
                     _lc1, _lc2 = st.columns([4, 1])
                     _lc1.markdown(f"`{_lk.replace('::', '.')}`")
