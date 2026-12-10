@@ -23,8 +23,19 @@ users/search on the target, and security/metadata/share (needs `message`, even w
 notify_on_share off).
 """
 import re
+import time
+
+import requests
 
 LEVEL = {"NO_ACCESS": 0, "READ_ONLY": 1, "MODIFY": 2}
+
+# A share call that got no answer at all: the connection was dropped (a proxy, or the cluster
+# closing a connection that sat idle while the operator read the results) or it timed out. Sharing
+# only adds, and the same share sent twice changes nothing, so sending it again is safe even when
+# the first one did land.
+_DROPPED = (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError)
+_WAITS = (3, 8)   # seconds before the second and third try
 WORD = {"READ_ONLY": "view", "MODIFY": "edit"}
 KIND = {"USER_GROUP": "group", "USER": "user"}
 
@@ -181,10 +192,41 @@ def batches(rows):
 
 
 def summary(rows):
+    """{status: count}. "failed: <why>" and "not confirmed: <why>" count under the word before
+    the colon, so the counts line stays one short line however many reasons there are."""
     n = {}
     for r in rows:
-        n[r["status"]] = n.get(r["status"], 0) + 1
+        k = r["status"].split(":", 1)[0]
+        n[k] = n.get(k, 0) + 1
     return n
+
+
+def problems(rows):
+    """{"failed" | "not confirmed": [distinct reasons]} for the rows a share did not settle."""
+    out = {}
+    for r in rows:
+        head, sep, why = r["status"].partition(": ")
+        if sep and head in ("failed", "not confirmed"):
+            out.setdefault(head, [])
+            if why not in out[head]:
+                out[head].append(why)
+    return out
+
+
+def name_width(names, streamlit_version):
+    """A table column width that shows the longest of these names whole. Group names run long and
+    differ only in the middle (...-DEV-SALES-ANALYST against ...-TEST-SALES-ANALYST), and the
+    widest preset, "large" (400px), clipped their last letters. Streamlit takes a width in pixels
+    from 1.47; before that the widest preset is all there is."""
+    try:
+        major, minor = (int(x) for x in str(streamlit_version).split(".")[:2])
+    except ValueError:
+        return "large"
+    if (major, minor) < (1, 47):
+        return "large"
+    longest = max((len(n or "") for n in names), default=0)
+    # ~7.2px a character in the table's font, measured off a clipped 400px column; 7.6 leaves room.
+    return max(200, min(640, round(longest * 7.6) + 24))
 
 
 # ── calls ───────────────────────────────────────────────────────────────────────────────────
@@ -221,28 +263,53 @@ def principal_checker(client):
     return exists
 
 
+def _send_share(client, body):
+    """POST one share. (response, None), or (None, why) when every try lost the connection."""
+    last = None
+    for attempt in range(len(_WAITS) + 1):
+        try:
+            return client._session.post(f"{client.host}/api/rest/2.0/security/metadata/share",
+                                        json=body, timeout=120), None
+        except _DROPPED as e:
+            last = e
+            if attempt < len(_WAITS):
+                time.sleep(_WAITS[attempt])
+    return None, (f"no answer from the target after {len(_WAITS) + 1} tries "
+                  f"({type(last).__name__})")
+
+
 def apply(client, rows, message="Shared to match the source cluster after a promotion"):
     """Send the shares, then read every touched object back and mark each row "added" only when
-    the target now holds the grant. Returns the rows (updated in place)."""
+    the target now holds the grant. Returns the rows (updated in place).
+
+    Never raises for the cluster's sake: a share that fails is marked "failed: <why>", and when the
+    read-back itself fails the sent rows are marked "not confirmed", since they may well have
+    landed. Check again re-reads the target and offers whatever is still missing."""
     errors = {}
     for (mtype, ptype, name, level), ids in batches(rows).items():
-        r = client._session.post(f"{client.host}/api/rest/2.0/security/metadata/share", json={
+        r, lost = _send_share(client, {
             "metadata_type": mtype, "metadata_identifiers": ids,
             "permissions": [{"principal": {"identifier": name, "type": ptype},
                              "share_mode": level}],
-            "notify_on_share": False, "message": message}, timeout=120)
-        if r.status_code != 204:
+            "notify_on_share": False, "message": message})
+        if lost or r.status_code != 204:
+            why = lost or f"HTTP {r.status_code}: {r.text[:200]}"
             for i in ids:
-                errors[(i, ptype, name.lower())] = f"HTTP {r.status_code}: {r.text[:200]}"
+                errors[(i, ptype, name.lower())] = why
     todo = [r for r in rows if r["status"] == ADD]
-    after = read_permissions(client, sorted({(r["target_id"], r["meta_type"]) for r in todo}))
+    try:
+        after = read_permissions(client, sorted({(r["target_id"], r["meta_type"]) for r in todo}))
+    except Exception as e:
+        after, unread = None, f"couldn't read the target back ({type(e).__name__})"
     for r in todo:
         err = errors.get((r["target_id"], r["ptype"], target_name(r).lower()))
-        now = target_level(after.get(r["target_id"]), r["ptype"], target_name(r))
-        if LEVEL[now] >= LEVEL[r["level"]]:
-            r["status"] = "added"
+        if after is not None:
+            # The read-back decides: a share whose answer was lost may still have landed.
+            now = target_level(after.get(r["target_id"]), r["ptype"], target_name(r))
+            r["status"] = ("added" if LEVEL[now] >= LEVEL[r["level"]]
+                           else "failed: " + (err or f"target still shows {now} after the share"))
         else:
-            r["status"] = "failed: " + (err or f"target still shows {now} after the share")
+            r["status"] = ("failed: " + err) if err else ("not confirmed: " + unread)
     return rows
 
 

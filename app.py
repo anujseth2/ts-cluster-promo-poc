@@ -664,6 +664,7 @@ _PROMOTION_STATE = (
     # showing the previous run's "Import complete." and no import button.
     "import_phase", "import_core_results", "import_leaf_files",
     "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
+    "_merged_bundle_sig",
     # The sidebar's connection rows come from these. Left behind, a fetch
     # that finds nothing (e.g. an AD group that doesn't exist) still showed
     # the previous run's source connection.
@@ -5510,7 +5511,13 @@ elif step == 4:
                        "import_results", "recon_report", "_rs_rows", "_import_bundle_sig"):
                 st.session_state.pop(_k, None)
 
-        if _nochange:
+        if _nochange and st.session_state.get("_merged_bundle_sig") == _bundle_sig:
+            # main matches because this run's own Merge & Import just merged the PR.
+            _url = st.session_state.get("pr_url")
+            st.success(f"**Merged into `main` by this run.** "
+                       + (f"The pull request [{_url}]({_url}) is merged, so " if _url else "")
+                       + f"all {len(_new_files)} promoted file(s) on `main` match this promotion.")
+        elif _nochange:
             # Say WHEN they landed. "Nothing to commit" on its own reads like a failure, when the
             # usual cause is simply that this same content was committed by an earlier run.
             _when = ""
@@ -5968,8 +5975,13 @@ elif step == 4:
                             }
                             st.session_state.import_phase = "core_failed"
                             st.rerun()
-                        if not _nochange and not gc.merge_pr():
-                            st.session_state.merge_failed = True
+                        if not _nochange:
+                            if gc.merge_pr():
+                                # Recorded so the page drawn after the import, which now finds
+                                # main matching, says this run merged it, not an earlier one.
+                                st.session_state._merged_bundle_sig = _bundle_sig
+                            else:
+                                st.session_state.merge_failed = True
                         # Feedback imports in a SEPARATE call AFTER tables+models commit. A first-time
                         # model+feedback in ONE batch fails (error 14500: feedback can't resolve the
                         # not-yet-committed model by obj_id) — and under ALL_OR_NONE that rolls the
@@ -6572,22 +6584,38 @@ elif step == 5:
                 _bits = [f"**{v}** {k}" for k, v in _n.items()]
                 with _rcol2:
                     st.markdown(" · ".join(_bits))
-                # Status sits next to what it is about, so it stays in view in a narrow window.
+                # Access and Status sit next to the object, so what happened stays in view when the
+                # wide name columns push the table past the window and it scrolls sideways.
                 _src_c, _tgt_c = _direction()
                 _any_ren = any(r.get("target_principal") for r in _rs_rows)
+                _share_names = [reshare.target_name(r) or "" for r in _rs_rows]
+                _src_names = [r["principal"] for r in _rs_rows if r.get("target_principal")]
                 st.dataframe(_sno(pd.DataFrame([{
-                    "Object": r["object"], "Share with": reshare.target_name(r) or "—",
+                    "Object": r["object"],
+                    "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
+                    "Share with": reshare.target_name(r) or "—",
                     **({f"Name on {_src_c}": (r["principal"] if r.get("target_principal")
                                               else "")} if _any_ren else {}),
-                    "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
                     "Group or user": reshare.KIND.get(r["ptype"], ""),
                     "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
                     use_container_width=True, hide_index=True,
-                    # Group names run long and differ only near the end (...-DEV-... against
-                    # ...-TEST-...), so both name columns get room instead of an even share.
+                    # Group names run long and differ only in the middle (...-DEV-... against
+                    # ...-TEST-...), so each name column is as wide as its longest name.
                     column_config={
-                        "Share with": st.column_config.TextColumn(width="large"),
-                        f"Name on {_src_c}": st.column_config.TextColumn(width="large")})
+                        "Share with": st.column_config.TextColumn(
+                            width=reshare.name_width(_share_names, st.__version__)),
+                        f"Name on {_src_c}": st.column_config.TextColumn(
+                            width=reshare.name_width(_src_names, st.__version__))})
+                _bad = reshare.problems(_rs_rows)
+                if _bad:
+                    _nf, _nc = _n.get("failed", 0), _n.get("not confirmed", 0)
+                    st.error(
+                        (f"**{_nf} share(s) did not go through:** "
+                         + "; ".join(_bad.get("failed", [])) + ". " if _nf else "")
+                        + (f"**{_nc} share(s) were sent but not confirmed:** "
+                           + "; ".join(_bad.get("not confirmed", [])) + ". " if _nc else "")
+                        + "Nothing was removed or lowered. Press **Check again** to re-read the "
+                          "target; anything still missing is offered again.")
                 if _n.get(reshare.MISSING):
                     st.warning("Some groups or users don't exist on the target, so they were not "
                                "shared. If a group has a different name there, share it by hand "
