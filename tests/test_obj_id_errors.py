@@ -205,3 +205,32 @@ def test_a_taken_obj_id_is_not_mistaken_for_a_shared_name():
     except RuntimeError as e:
         assert "taken_id" in str(e)
     assert c.obj_id_fallbacks == []
+
+
+def _held_by(holder_name):
+    class _C(_Client):
+        def find_holder_of_obj_id(self, obj_id, types=None):
+            return {"id": "h1", "name": holder_name, "type": "LOGICAL_TABLE", "obj_id": obj_id}
+    return _C("dimvendor_deprecated")
+
+
+def test_a_taken_obj_id_held_by_a_same_named_table_falls_back():
+    # Two tables named "dimvendor - deprecated": one already holds the slug, so the other gets
+    # name + short ID, the same as when the name itself is refused.
+    c = _held_by("dimvendor - deprecated")
+    assert c.update_obj_ids([{"identifier": "7a5b8297-x", "new_obj_id": "dimvendor_deprecated",
+                              "fallback_obj_id": "dimvendor_deprecated-7a5b8297",
+                              "name": "dimvendor - deprecated"}]) is True
+    assert c.obj_id_fallbacks == [("dimvendor_deprecated", "dimvendor_deprecated-7a5b8297")]
+
+
+def test_a_taken_obj_id_held_by_a_differently_named_object_is_not_swapped():
+    c = _held_by("Some other table")
+    try:
+        c.update_obj_ids([{"identifier": "g1", "new_obj_id": "dimvendor_deprecated",
+                           "fallback_obj_id": "dimvendor_deprecated-g1",
+                           "name": "dimvendor - deprecated"}])
+        assert False, "must raise"
+    except RuntimeError as e:
+        assert "Some other table" in str(e)
+    assert c.obj_id_fallbacks == []

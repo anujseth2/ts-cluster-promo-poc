@@ -1118,6 +1118,23 @@ class TSClient:
             body = resp.text or ""
         return "13146" in body or "name of an existing object" in body
 
+    def _held_by_namesake(self, resp, m) -> bool:
+        """True when the obj_id was refused as taken (14009) and the object holding it has the
+        same NAME as the one being set (m["name"]).
+
+        Seen on a customer cluster 2026-12-11: of two tables both named "dimvendor - deprecated",
+        one already had obj_id dimvendor_deprecated, so the same slug suggested for the other
+        was refused as taken rather than as a shared name (13146). Same cause, same fallback.
+        A holder with a different name is left as an error for the operator."""
+        name = (m.get("name") or "").strip().lower()
+        if not name or "already held" not in self._obj_id_error(resp):
+            return False
+        try:
+            holder = self.find_holder_of_obj_id(m["new_obj_id"])
+        except Exception:
+            holder = None
+        return bool(holder) and (holder.get("name") or "").strip().lower() == name
+
     def _explain_obj_id_failure(self, resp, wanted_obj_id: str) -> str:
         """The reason, plus WHO is holding the obj_id when that is the reason.
 
@@ -1145,7 +1162,7 @@ class TSClient:
         """
         Set obj_id on existing objects. mappings: [{"identifier": <guid>, "new_obj_id": <str>}],
         each optionally with "fallback_obj_id": tried when new_obj_id is refused because another
-        object has that NAME. Fallbacks used are listed in self.obj_id_fallbacks as (asked, set).
+        object has that NAME (13146), or holds it and has the same name as m["name"] (14009). Fallbacks used are listed in self.obj_id_fallbacks as (asked, set).
         POST /metadata/update-obj-id (10.8.0.cl+). Needs DATAMANAGEMENT or ADMINISTRATION.
         Returns True on success (HTTP 204 No Content); raises RuntimeError naming the offending
         object when it fails.
@@ -1166,7 +1183,7 @@ class TSClient:
         for m in mappings:
             r1 = resp if len(mappings) == 1 else self._update_obj_id_once([m])
             if r1.status_code not in (200, 204) and m.get("fallback_obj_id") \
-                    and self._is_name_clash(r1):
+                    and (self._is_name_clash(r1) or self._held_by_namesake(r1, m)):
                 # The suggested obj_id is the object's own name, and another object has that
                 # name, so the platform refuses it. Use the fallback (name + short GUID) instead.
                 r1 = self._update_obj_id_once([{**m, "new_obj_id": m["fallback_obj_id"]}])

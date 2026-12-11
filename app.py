@@ -2532,6 +2532,7 @@ elif step == 1:
                     # shares that name: fall back to name + short GUID, the platform's own style.
                     if not cur and new_id == _name_slug(row.object):
                         m["fallback_obj_id"] = f"{new_id}-{guid[:8]}"
+                        m["name"] = str(row.object)
                     mappings.append(m)
             if not mappings:
                 st.info("No obj_id changes to apply.")
