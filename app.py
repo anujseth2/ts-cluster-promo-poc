@@ -2413,7 +2413,8 @@ elif step == 1:
                 # table-reference does not carry one). Auto obj_ids (Name-<guid>) never match
                 # cross-cluster, so this catches auto-vs-auto too, not just missing.
                 dev_table_refs = {}   # {table_name: obj_id}
-                dev_model_refs = {}   # {model_name: obj_id}
+                dev_model_refs = {}   # {model_or_view_name: obj_id}
+                dev_view_names = set()   # which of those are views (listed as "view")
                 dev_leaf_refs  = {}   # {leaf_name: (kind, obj_id)}  kind in liveboard|answer
                 for item in items:
                     doc = _parse_edoc(item.get("edoc", "{}"))
@@ -2421,11 +2422,14 @@ elif step == 1:
                         tname = doc["table"].get("name")
                         if tname:
                             dev_table_refs[tname] = doc.get("obj_id", "")
-                    for mk in ("model", "worksheet"):
+                    # A view is matched on the target like a model: by name, as a LOGICAL_TABLE.
+                    for mk in ("model", "worksheet", "view"):
                         if mk in doc:
                             mname = doc[mk].get("name")
                             if mname:
                                 dev_model_refs[mname] = doc.get("obj_id", "")
+                                if mk == "view":
+                                    dev_view_names.add(mname)
                     for lk in ("liveboard", "answer"):
                         if lk in doc:
                             lname = doc[lk].get("name")
@@ -2470,7 +2474,8 @@ elif step == 1:
                 table_rows = []
                 for kind, refs in (("table", dev_table_refs), ("model", dev_model_refs)):
                     for oname, dev_oid in refs.items():
-                        table_rows.append(_row(oname, kind, dev_oid, prod_by_name.get(oname)))
+                        k = "view" if kind == "model" and oname in dev_view_names else kind
+                        table_rows.append(_row(oname, k, dev_oid, prod_by_name.get(oname)))
                 for lname, (lk, dev_oid) in dev_leaf_refs.items():
                     table_rows.append(_row(lname, lk, dev_oid, prod_leaf.get(lname)))
 
@@ -2562,7 +2567,7 @@ elif step == 1:
     table_rows = st.session_state.get("table_alignment", [])
     if table_rows:
         st.divider()
-        st.markdown("#### obj_id alignment — tables, models, liveboards & answers (source → target)")
+        st.markdown("#### obj_id alignment — tables, models, views, liveboards & answers (source → target)")
         misaligned  = [r for r in table_rows if r["state"] == "mismatch"]
         will_create = [r for r in table_rows if r["state"] == "create"]
         if misaligned:
@@ -2594,7 +2599,7 @@ elif step == 1:
                     oname, kind = r["object"], r["kind"]
                     if kind == "table":
                         dev_oid, prod_obj = dev_table_refs.get(oname, ""), prod_by_name.get(oname)
-                    elif kind == "model":
+                    elif kind in ("model", "view"):
                         dev_oid, prod_obj = dev_model_refs.get(oname, ""), prod_by_name.get(oname)
                     else:   # liveboard | answer
                         dev_oid  = (dev_leaf_refs.get(oname) or ("", ""))[1]
@@ -6118,12 +6123,14 @@ elif step == 5:
         for it in st.session_state.get("transformed_items", []):
             d = _parse_edoc(it.get("edoc", "{}"))
             ft = _friendly(d)
-            for k in ("table", "model", "worksheet", "liveboard", "answer"):
+            for k in ("table", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     type_by_name[node["name"]] = ft
                     if k in ("table", "model", "worksheet"):
                         extra = f"{len(node.get('columns', []) or [])} cols"
+                    elif k == "view":
+                        extra = f"{len(node.get('view_columns', []) or [])} cols"
                     elif k == "liveboard":
                         extra = f"{len(node.get('visualizations', []) or [])} viz"
                     else:
@@ -6151,7 +6158,7 @@ elif step == 5:
                 expected_fb[it.get("info", {}).get("name", "")] = [
                     e.get("feedback_phrase") for e in (d.get("nls_feedback", {}) or {}).get("feedback", []) or []]
                 continue
-            for k in ("table", "model", "worksheet", "liveboard", "answer"):
+            for k in ("table", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     promoted_objs.append({"name": node["name"], "obj_id": d.get("obj_id", ""),

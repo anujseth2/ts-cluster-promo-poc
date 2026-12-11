@@ -1372,7 +1372,7 @@ class TSClient:
         for t in tml_strings or []:
             try:
                 d = json.loads(t) if str(t).strip().startswith("{") else yaml.safe_load(t)
-                kind = next((k for k in ("table", "model", "worksheet", "liveboard", "answer")
+                kind = next((k for k in ("table", "model", "worksheet", "view", "liveboard", "answer")
                              if isinstance(d, dict) and k in d), "?")
                 node = (d.get(kind) or {}) if isinstance(d, dict) else {}
                 out.append({"kind": kind,

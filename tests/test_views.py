@@ -134,3 +134,75 @@ def test_the_page_never_calls_a_run_with_unpromotable_objects_passed(tmp_path, m
     assert "Validation passed" not in text
     assert "Some cohort" in text and "can't promote" in text
     assert p.button("next_3").disabled
+
+
+# ── after validation: obj_id Setup and Import Results know views too ─────────────────────────
+
+def _target_rows(view_obj_id):
+    return [{"metadata_name": "fact_sales", "metadata_id": "tgt-t", "metadata_obj_id": "fact_sales"},
+            {"metadata_name": "Sales Model", "metadata_id": "tgt-m",
+             "metadata_obj_id": "sales_model"},
+            {"metadata_name": "Sales by state view", "metadata_id": "tgt-v",
+             "metadata_obj_id": view_obj_id}]
+
+
+def _setup_page(tmp_path, monkeypatch, view_obj_id):
+    from validation_page import Page
+    p = Page(tmp_path, monkeypatch, state={"step": 1, "max_step": 1,
+                                           "selected_ids": ["t-guid", "m-guid", "v-guid"]})
+    p.source.export_tml = lambda ids: [_item(TABLE, "table"), _item(MODEL, "model"),
+                                       _item(VIEW, "view")]
+    p.target._post = lambda path, body: _target_rows(view_obj_id)
+    return p.run()
+
+
+def _alignment(p):
+    return {r["object"]: r for r in p.state("table_alignment")}
+
+
+def test_setup_flags_a_view_the_target_holds_under_another_obj_id(tmp_path, monkeypatch):
+    p = _setup_page(tmp_path, monkeypatch, view_obj_id="SalesByStateView-1a2b3c4d")
+    row = _alignment(p)["Sales by state view"]
+    assert (row["kind"], row["state"]) == ("view", "mismatch")
+    assert "importing would create DUPLICATES" in p.texts()
+    assert p.button("next_1").disabled
+
+
+def test_fixing_target_obj_ids_renames_the_targets_view(tmp_path, monkeypatch):
+    p = _setup_page(tmp_path, monkeypatch, view_obj_id="SalesByStateView-1a2b3c4d")
+    p.button(label_starts="Fix target obj_ids").click()
+    p.at.run()
+    sent = [c for c in p.target.calls if c[0] == "update_obj_ids"]
+    assert sent == [("update_obj_ids",
+                     [{"identifier": "tgt-v", "new_obj_id": "sales_by_state_view"}])]
+
+
+def test_setup_passes_a_view_already_aligned_on_the_target(tmp_path, monkeypatch):
+    p = _setup_page(tmp_path, monkeypatch, view_obj_id="sales_by_state_view")
+    assert {r["state"] for r in p.state("table_alignment")} == {"aligned"}
+    assert not p.button("next_1").disabled
+
+
+def test_import_results_lists_and_checks_the_view(tmp_path, monkeypatch):
+    from validation_page import Page
+    items = [_item(TABLE, "table"), _item(MODEL, "model"), _item(VIEW, "view")]
+    names = ["fact_sales", "Sales Model", "Sales by state view"]
+    p = Page(tmp_path, monkeypatch, state={
+        "step": 5, "max_step": 5, "transformed_items": items,
+        "import_results": [{"name": n, "type": "LOGICAL_TABLE", "status": "OK", "error": "",
+                            "new_id": f"new-{i}"} for i, n in enumerate(names)],
+        "pre_import_index": {}})
+    p.target._post = lambda path, body: _target_rows("sales_by_state_view")
+    p.run()
+    recon = {r["object"]: r for r in p.state("recon_report")}
+    assert recon["Sales by state view"]["type"] == "View"
+    assert recon["Sales by state view"]["verified"] == "present in place (obj_id matches)"
+    shown = [d for d in (e.value for e in p.at.dataframe) if "Object" in getattr(d, "columns", [])]
+    row = shown[0].set_index("Object").loc["Sales by state view"]
+    assert (row["Type"], row["obj_id (shared identity)"],
+            row["Columns (promoted vs target model)"]) == ("View", "sales_by_state_view", "1 cols")
+
+
+def test_the_import_log_names_a_view():
+    kinds = [d["kind"] for d in TSClient._describe_tmls([json.dumps(VIEW), json.dumps(MODEL)])]
+    assert kinds == ["view", "model"]

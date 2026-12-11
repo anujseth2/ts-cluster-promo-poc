@@ -13,7 +13,7 @@ Reused by app.py Step 4. Cluster-verified on ps-internal.
 """
 from typing import Dict, List
 
-_TYPE_META = {"Table": "LOGICAL_TABLE", "Model": "LOGICAL_TABLE",
+_TYPE_META = {"Table": "LOGICAL_TABLE", "Model": "LOGICAL_TABLE", "View": "LOGICAL_TABLE",
               "Liveboard": "LIVEBOARD", "Answer": "ANSWER"}
 
 
@@ -28,7 +28,7 @@ def _search(client, mtype: str) -> List[Dict]:
 def reconcile(target_client, promoted: List[Dict],
               expected_feedback: Dict[str, List[str]] = None) -> List[Dict]:
     """
-    promoted: [{name, obj_id, type}] with type in Table/Model/Liveboard/Answer.
+    promoted: [{name, obj_id, type}] with type in Table/Model/View/Liveboard/Answer.
     expected_feedback: {model_name: [phrases]} — the feedback we promoted (to confirm it landed).
     Returns [{object, type, verified, ok}] where `verified` is the reality-derived state and `ok`
     is whether it matches a healthy expectation (single present / feedback all present).
