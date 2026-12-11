@@ -42,6 +42,10 @@ def next_unlocked(state):
 
     "Validate against target" leaves discovered_meta; the combined apply removes it and leaves
     validation_ok / validation_errors, as the single-pass applies do."""
+    if state.get("unpromotable_objects"):
+        # Selected objects of a kind the tool can't promote were left out of the validation,
+        # so a clean result says nothing about them, and import would silently skip them.
+        return False
     meta = state.get("discovered_meta")
     if meta is not None:
         if meta.get("reason") == "request_failed":

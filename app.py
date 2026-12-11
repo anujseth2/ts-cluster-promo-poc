@@ -22,6 +22,7 @@ from services.tml_transformer import (
     parse_feedback_items,
     feedback_key,
     filter_feedback,
+    unpromotable_objects,
 )
 from services.resolution_apply import (
     CLEANUP_CACHE_KEYS, record_drop, recase_map, collect_ticks, bundle_part, remember, settle,
@@ -1725,6 +1726,7 @@ def _prepare_bundle():
                     transformed_items, _rn = realign_column_types(transformed_items, realign_map)
             st.session_state.transformed_items = transformed_items
             st.session_state.warnings          = warnings
+            st.session_state.unpromotable_objects = unpromotable_objects(warnings)
             st.session_state._export_fb_state  = _fb_state   # what feedback choice this export reflects
             st.session_state._export_sel       = _sel_sig    # and what promotion set
             st.session_state.pop("_fb_previews", None)   # recompute feedback preview vs the fresh export
@@ -3095,9 +3097,17 @@ elif step == 3:
         st.info("Nothing to promote.")
     else:
         warnings = st.session_state.get("warnings", [])
-        if warnings:
-            st.warning(f"{len(warnings)} transform warning(s): "
-                       + "; ".join(f"{w['object']}: {w['issue']}" for w in warnings))
+        _unprom = st.session_state.get("unpromotable_objects") or []
+        if _unprom:
+            st.error(f"{len(_unprom)} selected object(s) are of a kind this tool can't promote, so "
+                     "they are left out of validation and import: "
+                     + ", ".join(f"**{n}**" for n in _unprom)
+                     + ". Validation can't pass while they are selected. Leave them out on "
+                     "Select Assets to promote the rest.")
+        _other_w = [w for w in warnings if w.get("object") not in _unprom]
+        if _other_w:
+            st.warning(f"{len(_other_w)} transform warning(s): "
+                       + "; ".join(f"{w['object']}: {w['issue']}" for w in _other_w))
         ps = st.session_state.get("prune_summary")
         if ps and ps.get("tables"):
             st.info(f"Pruned {ps['tables']} table(s) out of the model — dropped "
@@ -3486,8 +3496,17 @@ elif step == 3:
                 d = _e if isinstance(_e, dict) else _parse_edoc(_e)
                 if "table" in d:
                     tables.append(it)
-                elif "model" in d or "worksheet" in d:
+                elif "model" in d or "worksheet" in d or "view" in d:
                     models.append(it)
+            # Models and views in the order they import (each after what it sits on).
+            _pos = {p: k for k, p in enumerate(items_to_files(models))}
+            models.sort(key=lambda it: _pos.get(next(iter(items_to_files([it])), ""), 0))
+
+            def _sits_on(it):
+                d = _parse_edoc(it.get("edoc", "{}"))
+                node = d.get("model") or d.get("worksheet") or d.get("view") or {}
+                return {t.get("name") for k in ("tables", "model_tables")
+                        for t in node.get(k, []) or [] if isinstance(t, dict)}
 
             def _strings(items_):
                 f = items_to_files(items_)
@@ -3510,18 +3529,30 @@ elif step == 3:
                     failures.append({"name": nm, "type": "table", "error": f"request failed: {e}"})
             # Only isolate models once tables are clean, so a table fault isn't misattributed.
             if not failures:
+                passed = {}   # name -> item, models/views that validated on their own
                 for it in models:
                     i += 1
                     nm = it.get("info", {}).get("name", "?")
                     _tick(f"{i}/{total}: model `{nm}`…")
+                    # A model on a view (or a view on a model) needs that object in the batch
+                    # too, or it fails as "Tables do not exist" when the target lacks it yet.
+                    _under, _todo = [], list(_sits_on(it))
+                    while _todo:   # and what THAT sits on, all the way down
+                        _n = _todo.pop()
+                        if _n in passed and passed[_n] not in _under:
+                            _under.insert(0, passed[_n])
+                            _todo += list(_sits_on(passed[_n]))
                     try:
-                        res = target_client().import_tml(all_table_strings + _strings([it]),
+                        res = target_client().import_tml(all_table_strings + _strings(_under)
+                                                         + _strings([it]),
                                                          policy="VALIDATE_ONLY")
                         bad = [r for r in res if is_blocking_result(r)]
                         if bad:
                             failures.append({"name": nm, "type": "model",
                                              "status": bad[0].get("status") or "ERROR",
                                              "error": (bad[0].get("error") or "")})
+                        else:
+                            passed[nm] = it
                     except Exception as e:
                         failures.append({"name": nm, "type": "model", "error": f"request failed: {e}"})
             return failures
@@ -5439,14 +5470,21 @@ elif step == 3:
                            notes=_bundle_notes(_summary))
                     st.rerun()
 
+        elif st.session_state.get("unpromotable_objects"):
+            # Never a pass: the objects above were left out of what was validated.
+            st.error("Not validated: " + ", ".join(
+                f"**{n}**" for n in st.session_state.unpromotable_objects)
+                + " can't be promoted by this tool, so a clean result would not cover them.")
         elif "validation_ok" in st.session_state:   # validated, and nothing blocking
-            tbls = mdls = leaves = 0
+            tbls = mdls = views = leaves = 0
             for i in filtered_items:
                 d = _parse_edoc(i.get("edoc", "{}"))
                 if "table" in d:
                     tbls += 1
                 elif "model" in d or "worksheet" in d:
                     mdls += 1
+                elif "view" in d:
+                    views += 1
                 elif "liveboard" in d or "answer" in d:
                     leaves += 1
             # Count the DISTINCT columns you chose to drop, not the running removal tally.
@@ -5460,7 +5498,8 @@ elif step == 3:
             # like a discrepancy (the old single figure double-counted on every re-export).
             _total_removed = len(st.session_state.get("dropped_cascade_names", set()) or set())
             dropped_vizs  = st.session_state.get("dropped_vizs_count", 0)
-            msg = f"Validation passed — {tbls} table(s) + {mdls} model(s) OK."
+            msg = (f"Validation passed — {tbls} table(s) + {mdls} model(s)"
+                   + (f" + {views} view(s)" if views else "") + " OK.")
             if dropped_count:
                 msg += f" {dropped_count} column(s) dropped"
                 if _total_removed > dropped_count:
@@ -5940,7 +5979,7 @@ elif step == 4:
                     promo_types = set()
                     for _it in filtered_items:
                         _d = _parse_edoc(_it.get("edoc", "{}"))
-                        if "table" in _d or "model" in _d or "worksheet" in _d:
+                        if "table" in _d or "model" in _d or "worksheet" in _d or "view" in _d:
                             promo_types.add("LOGICAL_TABLE")
                         if "liveboard" in _d:
                             promo_types.add("LIVEBOARD")
@@ -6070,6 +6109,7 @@ elif step == 5:
         def _friendly(d):
             if "table" in d:                       return "Table"
             if "model" in d or "worksheet" in d:   return "Model"
+            if "view" in d:                        return "View"
             if "liveboard" in d:                   return "Liveboard"
             if "answer" in d:                      return "Answer"
             return ""

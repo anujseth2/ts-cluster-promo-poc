@@ -17,8 +17,19 @@ import yaml
 from typing import Dict, List, Tuple, Optional
 
 
-# Top-level TML type keys
-TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "table")
+# Top-level TML type keys. A ThoughtSpot View ("view") is a saved search over a model or
+# tables; it promotes like a model: it sits on other objects, and models can sit on it.
+TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "view", "table")
+
+
+# Transform warning for an object whose TML kind this tool does not handle. Such an object is
+# left out of the files that are validated and imported, so it must never read as validated.
+UNPROMOTABLE = "Unknown TML type — this tool can't promote it, so it is not validated or imported"
+
+
+def unpromotable_objects(warnings: List[dict]) -> List[str]:
+    """Names of the objects transform_items could not handle (see UNPROMOTABLE)."""
+    return sorted({w.get("object", "") for w in warnings or [] if w.get("issue") == UNPROMOTABLE})
 
 
 def _tml_type(doc: dict) -> Optional[str]:
@@ -56,14 +67,15 @@ def extract_model_refs(doc: dict) -> List[str]:
 
 def extract_table_refs(doc: dict) -> List[str]:
     """
-    Return the names of physical/logical tables referenced by a model or worksheet.
-    Used to walk the dependency chain down to the tables a model sits on.
+    Return the names of the objects a model, worksheet or view sits on.
+    Used to walk the dependency chain down to the tables. For a view these are usually models,
+    and a model's may include a view, so the caller resolves each name to its kind.
     """
     refs = []
     typ = _tml_type(doc)
-    if typ in ("model", "worksheet"):
+    if typ in ("model", "worksheet", "view"):
         node = doc[typ]
-        # Worksheets use `tables`; Models (10.12+) use `model_tables`.
+        # Worksheets and views use `tables`; Models (10.12+) use `model_tables`.
         for key in ("tables", "model_tables"):
             for t in node.get(key, []):
                 name = t.get("name") or t.get("alias")
@@ -159,7 +171,7 @@ def transform_doc(
 
     typ = _tml_type(doc)
     if not typ:
-        return doc, ["Unknown TML type — skipped"]
+        return doc, [UNPROMOTABLE]
 
     obj = doc[typ]
 
@@ -196,6 +208,13 @@ def transform_doc(
                 t.pop("fqn", None)
                 _remap_connection(t, source_connection, target_connection, connection_map)
                 _remap_location(t, db_map, schema_map, location_map)
+
+    elif typ == "view":
+        # A view references what it sits on (a model, or tables) by name + fqn, like an answer.
+        # The fqn is a source GUID, so strip it and let the import resolve by obj_id.
+        for t in obj.get("tables", []) or []:
+            if isinstance(t, dict):
+                t.pop("fqn", None)
 
     elif typ == "answer":
         # An answer references its MODEL via tables[] carrying a source-cluster fqn. That fqn
@@ -292,6 +311,8 @@ def items_to_files(items: List[dict]) -> Dict[str, str]:
     TYPE_FOLDER = {
         "model":     "models",
         "worksheet": "models",
+        # Views sit in models/ so every step that validates or imports models takes them too.
+        "view":      "models",
         "liveboard": "liveboards",
         "answer":    "answers",
         "table":     "tables",
@@ -315,7 +336,51 @@ def items_to_files(items: List[dict]) -> Dict[str, str]:
         safe_name = obj_name.replace(" ", "_").replace("/", "-")
         path      = f"{folder}/{safe_name}.{typ}.tml"
         files[path] = json.dumps(doc, indent=2)
-    return files
+    return _ordered_files(files)
+
+
+def _doc_of(content: str) -> dict:
+    try:
+        return json.loads(content) if content.strip().startswith("{") else yaml.safe_load(content)
+    except Exception:
+        return {}
+
+
+def _order_by_dependency(entries: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Order (path, content) pairs of models and views so each comes after the ones it sits on.
+
+    A view sits on a model, and a model can sit on a view, so neither "models first" nor
+    "views first" is right. Edges come from the names and obj_ids each one references; anything
+    not in the set is ignored, and a cycle (not expected) keeps the original order."""
+    ident, refs = {}, {}
+    for i, (_, content) in enumerate(entries):
+        d = _doc_of(content)
+        typ = _tml_type(d)
+        node = (d.get(typ) or {}) if typ else {}
+        ident[i] = {x for x in (node.get("name"), d.get("obj_id")) if x}
+        r = set()
+        for key in ("tables", "model_tables"):
+            for t in node.get(key, []) or []:
+                if isinstance(t, dict):
+                    r |= {x for x in (t.get("name"), t.get("obj_id")) if x}
+        refs[i] = r
+    deps = {i: {j for j in ident if j != i and ident[j] & refs[i]} for i in ident}
+    out, done = [], set()
+    while len(done) < len(entries):
+        ready = [i for i in range(len(entries)) if i not in done and deps[i] <= done]
+        if not ready:
+            ready = [i for i in range(len(entries)) if i not in done]
+        for i in ready:
+            out.append(entries[i]); done.add(i)
+    return out
+
+
+def _ordered_files(files: Dict[str, str]) -> Dict[str, str]:
+    """Tables first, then models and views in dependency order, then everything else."""
+    tables = [(p, c) for p, c in files.items() if p.startswith("tables/")]
+    models = [(p, c) for p, c in files.items() if p.startswith("models/")]
+    rest   = [(p, c) for p, c in files.items() if not p.startswith(("tables/", "models/"))]
+    return dict(tables + _order_by_dependency(models) + rest)
 
 
 def files_to_tml_strings(files: Dict[str, str]) -> List[str]:
@@ -325,7 +390,7 @@ def files_to_tml_strings(files: Dict[str, str]) -> List[str]:
     Feedback imports after its model (it references the model's columns by name).
     """
     tables, models, feedback, others = [], [], [], []
-    for path, content in files.items():
+    for path, content in _ordered_files(files).items():
         if path.startswith("tables/"):
             tables.append(content)
         elif path.startswith("models/"):

@@ -182,7 +182,17 @@ class TSClient:
         return results
 
     def _resolve_names_to_ids(self, names, obj_type: str = "LOGICAL_TABLE") -> Dict[str, str]:
-        """Map object names to GUIDs via metadata search. Absent names are simply missing.
+        return {n: v[0] for n, v in self._resolve_names(names, obj_type).items()}
+
+    @staticmethod
+    def _is_model_kind(subtype: str) -> bool:
+        """A LOGICAL_TABLE subtype that sits on other objects rather than on the warehouse:
+        a model or worksheet (WORKSHEET) or a ThoughtSpot View (AGGR_WORKSHEET)."""
+        sub = (subtype or "").upper()
+        return "WORKSHEET" in sub or sub == "MODEL"
+
+    def _resolve_names(self, names, obj_type: str = "LOGICAL_TABLE") -> Dict[str, tuple]:
+        """Map object names to (GUID, subtype) via metadata search. Absent names are simply missing.
 
         `identifier` is an EXACT, CASE-SENSITIVE match (verified on-cluster): a name that does
         not exist comes back as HTTP 200 with zero rows, never as an error. So an HTTPError here
@@ -210,7 +220,9 @@ class TSClient:
             items = data if isinstance(data, list) else data.get("metadata", [])
             for it in items:
                 if it.get("metadata_name") == name:
-                    out[name] = it.get("metadata_id")
+                    sub = ((it.get("metadata_header") or {}).get("type")
+                           or it.get("metadata_sub_type") or "")
+                    out[name] = (it.get("metadata_id"), sub)
                     break
         return out
 
@@ -246,14 +258,32 @@ class TSClient:
         model_map = self._resolve_names_to_ids(model_names) if model_names else {}
         all_model_ids = list(dict.fromkeys(sel_models + list(model_map.values())))
 
-        # 2. all models (selected + leaf-derived) -> referenced table names
-        table_names = set()
-        if all_model_ids:
-            raw_m   = self.export_tml(all_model_ids)
-            model_items = raw_m if isinstance(raw_m, list) else raw_m.get("object", [])
-            for it in model_items:
-                table_names |= set(extract_table_refs(_parse(it)))
-        table_map = self._resolve_names_to_ids(table_names) if table_names else {}
+        # 2. all models (selected + leaf-derived) -> what they sit on. Usually tables, but a
+        # ThoughtSpot View sits on a model, and a model can sit on a view. Those come back as
+        # models and are walked in turn, so the stack is followed to the tables whatever the
+        # mix. A view put among the tables used to be exported as a table and skipped.
+        table_names, table_map = set(), {}
+        seen_models = set(all_model_ids)
+        frontier = list(all_model_ids)
+        while frontier:
+            raw_m = self.export_tml(frontier)
+            got = raw_m if isinstance(raw_m, list) else raw_m.get("object", [])
+            model_items += got
+            names = set()
+            for it in got:
+                names |= set(extract_table_refs(_parse(it)))
+            names -= table_names
+            table_names |= names
+            frontier = []
+            for nm, (gid, sub) in (self._resolve_names(names) if names else {}).items():
+                if self._is_model_kind(sub):
+                    model_map[nm] = gid
+                    if gid not in seen_models:
+                        seen_models.add(gid)
+                        all_model_ids.append(gid)
+                        frontier.append(gid)
+                else:
+                    table_map[nm] = gid
         all_table_ids = list(dict.fromkeys(sel_tables + list(table_map.values())))
 
         return {
@@ -265,7 +295,7 @@ class TSClient:
             "leaf_items":     leaf_items,  # exported leaf TML items (for drop previews)
             "model_items":    model_items, # exported model TML items (for drop previews)
             "missing_models": sorted(model_names - set(model_map)),
-            "missing_tables": sorted(table_names - set(table_map)),
+            "missing_tables": sorted(table_names - set(table_map) - set(model_map)),
         }
 
     def resolve_dependencies(self, leaf_ids: List[str]) -> Dict:
