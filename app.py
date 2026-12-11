@@ -1137,6 +1137,15 @@ def _name_slug(name: str) -> str:
 
 # ── Clients (cached per session) ──────────────────────────────────────────────
 
+def _sql_views_md(names) -> str:
+    """Select Assets: ticked SQL Views, which this tool can't promote."""
+    return (f"**{len(names)} SQL View(s) can't be promoted by this tool:** "
+            + ", ".join(f"`{n}`" for n in names)
+            + ". Untick to continue. If the target already has it, the model binds to that copy "
+              "and nothing is dropped. If not, it is pruned out of the model, and you'll see "
+              "what that drops before you confirm.")
+
+
 def _export_refused_md(errs) -> str:
     """The objects the source refused to export, with ThoughtSpot's reason for each."""
     return (f"**The source refused to export {len(errs)} object(s)**, so the tool can't read their "
@@ -2198,6 +2207,7 @@ if step == 0:
                 _bump_editor("promoset")
             _psel = st.session_state.setdefault("promo_selected", set(_promo_ids))
 
+            _sqlv = set(dep.get("sql_views") or [])
             _rows_ps = []
             for _kind, _ids in (("model", dep["model_ids"]), ("table", dep["table_ids"])):
                 for i in _ids:
@@ -2216,7 +2226,7 @@ if step == 0:
                     _rows_ps.append({
                         "#": len(_rows_ps) + 1,
                         "Object": nm,
-                        "Kind": _kind,
+                        "Kind": "SQL view" if i in _sqlv else _kind,
                         "On target": ("⚪ unknown" if present_err
                                       else "🟢 yes" if on_tgt else "🔴 no"),
                         "Promote?": i in _psel,
@@ -2344,6 +2354,11 @@ if step == 0:
 
             if dep.get("export_errors"):
                 st.error(_export_refused_md(dep["export_errors"]))
+            _sqlv_in = [id2name.get(i, i) for i in dep["table_ids"]
+                        if i in _sqlv and i not in excluded]
+            st.session_state._sql_views_selected = _sqlv_in
+            if _sqlv_in:
+                st.error(_sql_views_md(_sqlv_in))
             missing = dep["missing_models"] + dep["missing_tables"]
             if missing:
                 st.warning("Unresolved on the source cluster: "
@@ -2364,9 +2379,14 @@ if step == 0:
 
     _refused = (st.session_state.get("dep_info") or {}).get("export_errors") \
         if st.session_state.get("selected_ids") else None
-    can_next = bool(st.session_state.get("selected_ids")) and not unsafe and not _refused
+    _sqlv_sel = st.session_state.get("_sql_views_selected") \
+        if st.session_state.get("selected_ids") else None
+    can_next = (bool(st.session_state.get("selected_ids")) and not unsafe and not _refused
+                and not _sqlv_sel)
     if _refused:
         hint = "The source refused to export some objects (named above)."
+    elif _sqlv_sel:
+        hint = "Untick the SQL View(s) named above to continue."
     elif unsafe:
         hint = ("Some excluded objects are missing on the target — re-include them, "
                 "acknowledge the drop, or add them to the target first.")

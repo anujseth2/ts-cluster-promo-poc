@@ -226,6 +226,18 @@ class TSClient:
                     break
         return out
 
+    def _subtypes(self, ids) -> Dict[str, str]:
+        """GUID -> LOGICAL_TABLE subtype (e.g. ONE_TO_ONE_LOGICAL, SQL_VIEW), in one search."""
+        if not ids:
+            return {}
+        data = self._post("/api/rest/2.0/metadata/search", {
+            "metadata": [{"type": "LOGICAL_TABLE", "identifier": i} for i in ids],
+            "record_size": len(ids)})
+        items = data if isinstance(data, list) else data.get("metadata", [])
+        return {it.get("metadata_id"): ((it.get("metadata_header") or {}).get("type")
+                                        or it.get("metadata_sub_type") or "")
+                for it in items}
+
     # ── Dependency walk: mixed roots (leaves / models / tables) -> full stack ────
 
     def resolve_promotion(self, leaf_ids: Optional[List[str]] = None,
@@ -262,7 +274,7 @@ class TSClient:
         # ThoughtSpot View sits on a model, and a model can sit on a view. Those come back as
         # models and are walked in turn, so the stack is followed to the tables whatever the
         # mix. A view put among the tables used to be exported as a table and skipped.
-        table_names, table_map = set(), {}
+        table_names, table_map, sub_by_id = set(), {}, {}
         seen_models = set(all_model_ids)
         frontier = list(all_model_ids)
         while frontier:
@@ -284,7 +296,15 @@ class TSClient:
                         frontier.append(gid)
                 else:
                     table_map[nm] = gid
+                    sub_by_id[gid] = sub
         all_table_ids = list(dict.fromkeys(sel_tables + list(table_map.values())))
+        # A ThoughtSpot SQL View is a LOGICAL_TABLE too, so it lands among the tables, but its
+        # TML is `sql_view` and this tool cannot promote it. Say which ones they are so Select
+        # Assets can flag them, instead of 2c refusing them after obj_id Setup and Source Audit.
+        unknown = [i for i in sel_tables if i not in sub_by_id]
+        if unknown:
+            sub_by_id.update(self._subtypes(unknown))
+        sql_views = [i for i in all_table_ids if (sub_by_id.get(i) or "").upper() == "SQL_VIEW"]
 
         return {
             "leaf_ids":       leaf_ids,
@@ -297,6 +317,7 @@ class TSClient:
             # Objects the source refused to export: their TML, and so what they sit on, is
             # unknown, and they cannot be promoted. Named here so the page can say why.
             "export_errors":  export_failures(leaf_items + model_items),
+            "sql_views":      sql_views,   # table ids that are SQL Views (not promotable)
             "missing_models": sorted(model_names - set(model_map)),
             "missing_tables": sorted(table_names - set(table_map) - set(model_map)),
         }
