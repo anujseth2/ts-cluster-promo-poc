@@ -15,6 +15,7 @@ from services.ts_client import TSClient
 from services.git_client import GitClient
 from services.tml_transformer import (
     detect_issues,
+    export_failures,
     transform_items,
     extract_model_refs,
     items_to_files,
@@ -1135,6 +1136,14 @@ def _name_slug(name: str) -> str:
 
 
 # ── Clients (cached per session) ──────────────────────────────────────────────
+
+def _export_refused_md(errs) -> str:
+    """The objects the source refused to export, with ThoughtSpot's reason for each."""
+    return (f"**The source refused to export {len(errs)} object(s)**, so the tool can't read their "
+            "TML: not their `obj_id`, not what they are built on. They can't be promoted as they "
+            "are.\n" + "\n".join(f"- `{e['name']}`: {e['error']}" for e in errs)
+            + "\n\nLeave them out, or clear the reason on the source and check again.")
+
 
 def _make_client(prefix: str) -> TSClient:
     """Build a cluster client from TS_<prefix>_* env vars. Token wins over user/pass."""
@@ -2333,6 +2342,8 @@ if step == 0:
             included = [i for i in order if i not in excluded]
             st.session_state.selected_ids = included
 
+            if dep.get("export_errors"):
+                st.error(_export_refused_md(dep["export_errors"]))
             missing = dep["missing_models"] + dep["missing_tables"]
             if missing:
                 st.warning("Unresolved on the source cluster: "
@@ -2351,8 +2362,12 @@ if step == 0:
         else:
             st.session_state.selected_ids = []
 
-    can_next = bool(st.session_state.get("selected_ids")) and not unsafe
-    if unsafe:
+    _refused = (st.session_state.get("dep_info") or {}).get("export_errors") \
+        if st.session_state.get("selected_ids") else None
+    can_next = bool(st.session_state.get("selected_ids")) and not unsafe and not _refused
+    if _refused:
+        hint = "The source refused to export some objects (named above)."
+    elif unsafe:
         hint = ("Some excluded objects are missing on the target — re-include them, "
                 "acknowledge the drop, or add them to the target first.")
     elif not st.session_state.get("selected_ids"):
@@ -2389,6 +2404,13 @@ elif step == 1:
             with st.spinner("Exporting TML from the source cluster…"):
                 raw   = source_client().export_tml(selected_ids)
                 items = raw if isinstance(raw, list) else raw.get("object", [])
+                # An object the source refused to export has no TML, so it has no obj_id to read
+                # and setting one changes nothing here. Listed apart with ThoughtSpot's reason;
+                # it used to show as "missing obj_id", and Apply never made it go away.
+                st.session_state.objid_export_errors = export_failures(items)
+                _refused_ids = {e["id"] for e in st.session_state.objid_export_errors}
+                items = [it for it in items
+                         if (it.get("info") or {}).get("id") not in _refused_ids]
 
                 # Part A: object-level obj_ids
                 status_rows = []
@@ -2497,6 +2519,10 @@ elif step == 1:
     import pandas as pd
 
     status = st.session_state.get("obj_id_status", [])
+    _objid_refused = (st.session_state.get("objid_export_errors") or []) \
+        if "obj_id_status" in st.session_state else []
+    if _objid_refused:
+        st.error(_export_refused_md(_objid_refused))
     if status:
         st.markdown("#### Selected objects")
         missing_objs = [r for r in status if not r["ok"]]
@@ -2641,8 +2667,11 @@ elif step == 1:
     all_ok = (
         bool(status) and not [r for r in status if not r["ok"]]
         and not [r for r in table_rows if r["state"] == "mismatch"]
+        and not _objid_refused
     )
-    if not status:
+    if _objid_refused:
+        nav_hint = "The source refused to export some objects (named above)."
+    elif not status:
         nav_hint = "Resolve obj_id setup for the selected assets first."
     elif [r for r in status if not r["ok"]]:
         nav_hint = "Some objects still need an obj_id assigned before you can continue."

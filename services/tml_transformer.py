@@ -13,6 +13,7 @@ untouched, so a future move to parameterised TML is a no-op here.
 """
 
 import json
+import re
 import yaml
 from typing import Dict, List, Tuple, Optional
 
@@ -63,6 +64,37 @@ def extract_model_refs(doc: dict) -> List[str]:
         if name:
             refs.append(name)
     return list(set(refs))
+
+
+def export_failure(item) -> Optional[str]:
+    """ThoughtSpot's reason an object in a TML export came back without its TML, else None.
+
+    The export answers 200 for the batch and marks each object it refused with
+    info.status.status_code ERROR and no edoc, e.g. FORBIDDEN "Cannot download TML due to lack
+    of access to objects". Read as TML, such an object is an empty document: no obj_id, nothing
+    it sits on, so it looked like an object missing its obj_id that Apply could never fix."""
+    info = (item or {}).get("info") or {}
+    status = info.get("status") or {}
+    code = str(status.get("status_code") or "OK").upper()
+    if code == "OK" and (item or {}).get("edoc"):
+        return None
+    msg = str(status.get("error_message") or "").strip()
+    m = re.search(r"Error Message:\s*(.+)", msg)
+    reason = (m.group(1) if m else msg.splitlines()[0] if msg else "no TML came back").strip()
+    kind = re.search(r"Error Code:\s*([A-Z_]+)", msg)
+    return f"{kind.group(1)}: {reason}" if kind and kind.group(1) not in reason else reason
+
+
+def export_failures(items) -> List[dict]:
+    """[{name, id, error}] for every object in a TML export that came back without its TML."""
+    out = []
+    for it in items or []:
+        why = export_failure(it)
+        if why:
+            info = it.get("info") or {}
+            out.append({"name": info.get("name") or info.get("id") or "?",
+                        "id": info.get("id"), "error": why})
+    return out
 
 
 def extract_table_refs(doc: dict) -> List[str]:

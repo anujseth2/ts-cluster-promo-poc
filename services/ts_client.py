@@ -23,7 +23,7 @@ _TRANSIENT = (requests.exceptions.ConnectionError,
               requests.exceptions.ChunkedEncodingError)
 _RETRY_BACKOFF = (3, 8, 20)   # seconds between attempts
 
-from services.tml_transformer import extract_model_refs, extract_table_refs
+from services.tml_transformer import extract_model_refs, extract_table_refs, export_failures
 
 
 METADATA_TYPES = ["LOGICAL_TABLE", "LIVEBOARD", "ANSWER"]
@@ -294,6 +294,9 @@ class TSClient:
             "table_map":      table_map,   # derived table name -> id
             "leaf_items":     leaf_items,  # exported leaf TML items (for drop previews)
             "model_items":    model_items, # exported model TML items (for drop previews)
+            # Objects the source refused to export: their TML, and so what they sit on, is
+            # unknown, and they cannot be promoted. Named here so the page can say why.
+            "export_errors":  export_failures(leaf_items + model_items),
             "missing_models": sorted(model_names - set(model_map)),
             "missing_tables": sorted(table_names - set(table_map) - set(model_map)),
         }
