@@ -2493,6 +2493,8 @@ elif step == 1:
     if status:
         st.markdown("#### Selected objects")
         missing_objs = [r for r in status if not r["ok"]]
+        if st.session_state.get("_objid_fallback_note"):
+            st.info(st.session_state.pop("_objid_fallback_note"))
         if not missing_objs:
             st.success("All selected objects have `obj_id` set.")
         else:
@@ -2525,14 +2527,25 @@ elif step == 1:
                 guid   = (item.get("info") or {}).get("id")
                 cur    = _parse_edoc(item.get("edoc", "{}")).get("obj_id", "") or ""
                 if new_id and guid and new_id != cur:
-                    mappings.append({"identifier": guid, "new_obj_id": new_id})
+                    m = {"identifier": guid, "new_obj_id": new_id}
+                    # Our own suggestion is the name, which can't be used when another object
+                    # shares that name: fall back to name + short GUID, the platform's own style.
+                    if not cur and new_id == _name_slug(row.object):
+                        m["fallback_obj_id"] = f"{new_id}-{guid[:8]}"
+                    mappings.append(m)
             if not mappings:
                 st.info("No obj_id changes to apply.")
             else:
                 try:
                     with st.spinner(f"Setting obj_id on {len(mappings)} source object(s)…"):
-                        source_client().update_obj_ids(mappings)
+                        _sc = source_client()
+                        _sc.update_obj_ids(mappings)
                     st.success(f"obj_id set on {len(mappings)} source object(s).")
+                    _fb = getattr(_sc, "obj_id_fallbacks", [])
+                    if _fb:
+                        st.session_state._objid_fallback_note = (
+                            f"{len(_fb)} name(s) are shared with another object, so these got the "
+                            "name plus a short ID: " + ", ".join(f"`{b}`" for _, b in _fb))
                     st.session_state._objids_dirty = True   # export is now stale -> Git Ops re-exports
                     for _k in ("obj_id_status", "_raw_items", "table_alignment", "prod_by_name",
                                "prod_leaf", "dev_table_refs", "dev_model_refs", "dev_leaf_refs"):

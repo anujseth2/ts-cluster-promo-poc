@@ -143,3 +143,65 @@ def test_an_invisible_holder_is_said_to_be_invisible():
     except RuntimeError as e:
         msg = str(e)
     assert "cannot see" in msg and "owner or an admin" in msg
+
+
+# Customer cluster 2026-12-11: a suggested obj_id equal to the table's own name is refused when a second
+# table has the same name (HTTP 400, code 13146).
+_NAME_CLASH = {"error": {"message": {"debug": {
+    "code": 13146, "incident_id_guid": "00000000-0000-0000-0000-000000000001",
+    "trace_id_guid": "tracing-disabled",
+    "debug": "[\"Cannot set obj_id to the name of an existing object in this org\"]"}}}}
+
+
+class _Clash(TSClient):
+    """Refuses any obj_id in `shared` (names another object also has); everything else sets."""
+    def __init__(self, shared):
+        self.shared, self.sent = set(shared), []
+
+    def _update_obj_id_once(self, mappings):
+        self.sent.append([m["new_obj_id"] for m in mappings])
+        if any(m["new_obj_id"] in self.shared for m in mappings):
+            return _Resp(400, _NAME_CLASH)
+        return _Resp(204)
+
+
+def test_a_shared_name_falls_back_to_name_plus_short_id():
+    c = _Clash({"dim_parent"})
+    maps = [{"identifier": "g1", "new_obj_id": "fact_sales", "fallback_obj_id": "fact_sales-g1"},
+            {"identifier": "ab12cd34-0000", "new_obj_id": "dim_parent",
+             "fallback_obj_id": "dim_parent-ab12cd34"}]
+    assert c.update_obj_ids(maps) is True
+    assert c.obj_id_fallbacks == [("dim_parent", "dim_parent-ab12cd34")]
+    assert ["dim_parent-ab12cd34"] in c.sent
+    assert ["fact_sales-g1"] not in c.sent, "a name that sets fine keeps its name"
+
+
+def test_a_single_shared_name_falls_back_too():
+    c = _Clash({"dim_parent"})
+    assert c.update_obj_ids([{"identifier": "g", "new_obj_id": "dim_parent",
+                              "fallback_obj_id": "dim_parent-g"}]) is True
+    assert c.obj_id_fallbacks == [("dim_parent", "dim_parent-g")]
+
+
+def test_no_fallback_for_an_obj_id_the_user_typed():
+    # Only our own suggestion carries a fallback. A value the user typed is never swapped.
+    c = _Clash({"my_choice"})
+    try:
+        c.update_obj_ids([{"identifier": "g", "new_obj_id": "my_choice"}])
+        assert False, "must raise"
+    except RuntimeError as e:
+        assert "13146" in str(e) or "name of an existing object" in str(e)
+    assert c.sent == [["my_choice"]]
+
+
+def test_a_taken_obj_id_is_not_mistaken_for_a_shared_name():
+    # 14009 (obj_id held by another object) is a different failure: no silent fallback.
+    class _C(_Client):
+        def find_holder_of_obj_id(self, obj_id, types=None): return None
+    c = _C("taken_id")
+    try:
+        c.update_obj_ids([{"identifier": "g1", "new_obj_id": "taken_id", "fallback_obj_id": "x-g1"}])
+        assert False, "must raise"
+    except RuntimeError as e:
+        assert "taken_id" in str(e)
+    assert c.obj_id_fallbacks == []

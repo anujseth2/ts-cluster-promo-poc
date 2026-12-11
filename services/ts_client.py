@@ -1104,6 +1104,20 @@ class TSClient:
             return "the account lacks DATAMANAGEMENT or ADMINISTRATION."
         return f"HTTP {resp.status_code}: {body}"
 
+    @staticmethod
+    def _is_name_clash(resp) -> bool:
+        """True when update-obj-id refused an obj_id because it equals another object's NAME.
+
+        Seen on a customer cluster 2026-12-11: HTTP 400, code 13146, "Cannot set obj_id to the name of an
+        existing object in this org", for tables whose name is shared by a second table. A name
+        slug suggested for such a table can never be set, while one for a uniquely named table
+        sets fine."""
+        try:
+            body = json.dumps(resp.json())
+        except Exception:
+            body = resp.text or ""
+        return "13146" in body or "name of an existing object" in body
+
     def _explain_obj_id_failure(self, resp, wanted_obj_id: str) -> str:
         """The reason, plus WHO is holding the obj_id when that is the reason.
 
@@ -1129,7 +1143,9 @@ class TSClient:
 
     def update_obj_ids(self, mappings: List[Dict]) -> bool:
         """
-        Set obj_id on existing objects. mappings: [{"identifier": <guid>, "new_obj_id": <str>}].
+        Set obj_id on existing objects. mappings: [{"identifier": <guid>, "new_obj_id": <str>}],
+        each optionally with "fallback_obj_id": tried when new_obj_id is refused because another
+        object has that NAME. Fallbacks used are listed in self.obj_id_fallbacks as (asked, set).
         POST /metadata/update-obj-id (10.8.0.cl+). Needs DATAMANAGEMENT or ADMINISTRATION.
         Returns True on success (HTTP 204 No Content); raises RuntimeError naming the offending
         object when it fails.
@@ -1138,21 +1154,31 @@ class TSClient:
         response says nothing about which. On failure this retries them individually to name the
         culprit — without that, a 20-object fix reports a single opaque 500.
         """
+        self.obj_id_fallbacks = []
         if not mappings:
             return True
         resp = self._update_obj_id_once(mappings)
         if resp.status_code in (200, 204):
             return True
-        if len(mappings) == 1:
+        if len(mappings) == 1 and not mappings[0].get("fallback_obj_id"):
             raise RuntimeError(self._explain_obj_id_failure(resp, mappings[0]["new_obj_id"]))
         bad, ok = [], 0
         for m in mappings:
-            r1 = self._update_obj_id_once([m])
+            r1 = resp if len(mappings) == 1 else self._update_obj_id_once([m])
+            if r1.status_code not in (200, 204) and m.get("fallback_obj_id") \
+                    and self._is_name_clash(r1):
+                # The suggested obj_id is the object's own name, and another object has that
+                # name, so the platform refuses it. Use the fallback (name + short GUID) instead.
+                r1 = self._update_obj_id_once([{**m, "new_obj_id": m["fallback_obj_id"]}])
+                if r1.status_code in (200, 204):
+                    self.obj_id_fallbacks.append((m["new_obj_id"], m["fallback_obj_id"]))
             if r1.status_code in (200, 204):
                 ok += 1
             else:
                 bad.append(f"`{m['new_obj_id']}` — "
                            + self._explain_obj_id_failure(r1, m["new_obj_id"]))
+        if not bad:
+            return True
         raise RuntimeError(
             f"{ok} of {len(mappings)} obj_id(s) set; {len(bad)} failed:\n- " + "\n- ".join(bad))
 
