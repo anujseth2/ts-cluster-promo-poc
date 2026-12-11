@@ -1925,6 +1925,8 @@ if step == 0:
                 id2name[i] = nm
             for nm, i in dep["table_map"].items():
                 id2name[i] = nm
+            for i, nm in (dep.get("names_by_id") or {}).items():
+                id2name.setdefault(i, nm)   # names can repeat; ids from the walk are exact
             # Target presence by name (cross-cluster names are preserved) — guards exclusion.
             mt_names = sorted({id2name.get(i, "") for i in dep["model_ids"] + dep["table_ids"]
                                if id2name.get(i)})

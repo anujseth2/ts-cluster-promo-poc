@@ -102,6 +102,13 @@ class _Walk(TSClient):
     def _resolve_names(self, names, obj_type="LOGICAL_TABLE"):
         return {n: self.KIND[n] for n in names if n in self.KIND}
 
+    OBJ_IDS = {"t-guid": "fact_sales", "m-guid": "sales_model", "v-guid": "sales_by_state_view",
+               "mv-guid": "model_on_view"}
+
+    def _post(self, path, body):      # exact lookups by obj_id / GUID
+        from fake_search import search
+        return search({g: (n, self.OBJ_IDS[g], sub) for n, (g, sub) in self.KIND.items()}, body)
+
 
 def test_a_selected_view_brings_its_model_and_tables():
     dep = _Walk().resolve_promotion(model_ids=["v-guid"])

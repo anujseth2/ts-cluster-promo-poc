@@ -23,7 +23,8 @@ _TRANSIENT = (requests.exceptions.ConnectionError,
               requests.exceptions.ChunkedEncodingError)
 _RETRY_BACKOFF = (3, 8, 20)   # seconds between attempts
 
-from services.tml_transformer import extract_model_refs, extract_table_refs, export_failures
+from services.tml_transformer import (extract_model_refs, extract_table_refs, export_failures,
+                                      extract_model_ref_ids, extract_table_ref_ids, ref_key)
 
 
 METADATA_TYPES = ["LOGICAL_TABLE", "LIVEBOARD", "ANSWER"]
@@ -226,6 +227,60 @@ class TSClient:
                     break
         return out
 
+    def _lookup_exact(self, field: str, values) -> Dict[str, tuple]:
+        """LOGICAL_TABLEs by `obj_identifier` (obj_id) or `identifier` (GUID), batched.
+        Returns {value: (GUID, name, subtype)}; a value with no match is simply absent.
+
+        `identifier` does not match obj_ids (verified on-cluster: zero rows), `obj_identifier`
+        does. A cluster that rejects the field outright (400) leaves the caller to fall back on
+        the name; any other refusal is systemic and raises, as in _resolve_names."""
+        values = list(dict.fromkeys(v for v in values if v))
+        out = {}
+        for i in range(0, len(values), 100):
+            chunk = values[i:i + 100]
+            try:
+                data = self._post("/api/rest/2.0/metadata/search", {
+                    "metadata": [{"type": "LOGICAL_TABLE", field: v} for v in chunk],
+                    "record_size": 2 * len(chunk)})
+            except requests.HTTPError as e:
+                code = getattr(getattr(e, "response", None), "status_code", "?")
+                if code == 400:
+                    return {}
+                raise RuntimeError(
+                    f"the source refused a metadata lookup (HTTP {code}) while resolving what "
+                    "the selected objects are built on. Nothing was resolved.") from e
+            items = data if isinstance(data, list) else data.get("metadata", [])
+            for it in items:
+                key = it.get("metadata_obj_id") if field == "obj_identifier" else it.get("metadata_id")
+                if key in chunk:
+                    sub = ((it.get("metadata_header") or {}).get("type")
+                           or it.get("metadata_sub_type") or "")
+                    out.setdefault(key, (it.get("metadata_id"), it.get("metadata_name"), sub))
+        return out
+
+    def _resolve_refs(self, refs) -> List[tuple]:
+        """[(name, GUID, subtype)] for TML references, each resolved to the exact object: by its
+        obj_id, else its GUID (fqn), else, only when the TML gives neither, by name. A reference
+        whose obj_id or GUID finds nothing falls back to its name too. Unresolved ones are left
+        out, so the caller can report them as missing."""
+        by_oid = self._lookup_exact("obj_identifier", [r["obj_id"] for r in refs if r.get("obj_id")])
+        left = [r for r in refs if not (r.get("obj_id") and r["obj_id"] in by_oid)]
+        by_gid = self._lookup_exact("identifier", [r["fqn"] for r in left if r.get("fqn")])
+        left = [r for r in left if not (r.get("fqn") and r["fqn"] in by_gid)]
+        by_name = self._resolve_names({r["name"] for r in left}) if left else {}
+        out = []
+        for r in refs:
+            if r.get("obj_id") in by_oid:
+                gid, _, sub = by_oid[r["obj_id"]]
+            elif r.get("fqn") in by_gid:
+                gid, _, sub = by_gid[r["fqn"]]
+            elif r["name"] in by_name:
+                gid, sub = by_name[r["name"]]
+            else:
+                continue
+            out.append((r["name"], gid, sub))
+        return out
+
     def _subtypes(self, ids) -> Dict[str, str]:
         """GUID -> LOGICAL_TABLE subtype (e.g. ONE_TO_ONE_LOGICAL, SQL_VIEW), in one search."""
         if not ids:
@@ -261,33 +316,45 @@ class TSClient:
         # 1. leaves -> referenced model names
         leaf_items  = []
         model_items = []
-        model_names = set()
+        model_refs  = []
+        names_by_id = {}
         if leaf_ids:
             raw   = self.export_tml(leaf_ids)
             leaf_items = raw if isinstance(raw, list) else raw.get("object", [])
             for it in leaf_items:
-                model_names |= set(extract_model_refs(_parse(it)))
-        model_map = self._resolve_names_to_ids(model_names) if model_names else {}
-        all_model_ids = list(dict.fromkeys(sel_models + list(model_map.values())))
+                model_refs += extract_model_ref_ids(_parse(it))
+        model_refs = list({ref_key(r): r for r in model_refs}.values())
+        model_names = {r["name"] for r in model_refs}
+        model_map, leaf_model_ids = {}, []
+        for nm, gid, _sub in (self._resolve_refs(model_refs) if model_refs else []):
+            model_map[nm] = gid
+            names_by_id[gid] = nm
+            leaf_model_ids.append(gid)
+        all_model_ids = list(dict.fromkeys(sel_models + leaf_model_ids))
 
         # 2. all models (selected + leaf-derived) -> what they sit on. Usually tables, but a
         # ThoughtSpot View sits on a model, and a model can sit on a view. Those come back as
         # models and are walked in turn, so the stack is followed to the tables whatever the
         # mix. A view put among the tables used to be exported as a table and skipped.
-        table_names, table_map, sub_by_id = set(), {}, {}
-        seen_models = set(all_model_ids)
+        # Each reference is resolved by the obj_id/GUID the exported TML gives for it, not by its
+        # name: with duplicate names the name lookup took whichever object came first.
+        table_names, table_map, sub_by_id, table_gids = set(), {}, {}, []
+        seen_models, seen_refs = set(all_model_ids), set()
         frontier = list(all_model_ids)
         while frontier:
             raw_m = self.export_tml(frontier)
             got = raw_m if isinstance(raw_m, list) else raw_m.get("object", [])
             model_items += got
-            names = set()
+            refs = {}
             for it in got:
-                names |= set(extract_table_refs(_parse(it)))
-            names -= table_names
-            table_names |= names
+                for r in extract_table_ref_ids(_parse(it)):
+                    if ref_key(r) not in seen_refs:
+                        refs.setdefault(ref_key(r), r)
+            seen_refs |= set(refs)
+            table_names |= {r["name"] for r in refs.values()}
             frontier = []
-            for nm, (gid, sub) in (self._resolve_names(names) if names else {}).items():
+            for nm, gid, sub in (self._resolve_refs(list(refs.values())) if refs else []):
+                names_by_id.setdefault(gid, nm)
                 if self._is_model_kind(sub):
                     model_map[nm] = gid
                     if gid not in seen_models:
@@ -296,8 +363,9 @@ class TSClient:
                         frontier.append(gid)
                 else:
                     table_map[nm] = gid
+                    table_gids.append(gid)
                     sub_by_id[gid] = sub
-        all_table_ids = list(dict.fromkeys(sel_tables + list(table_map.values())))
+        all_table_ids = list(dict.fromkeys(sel_tables + table_gids))
         # A ThoughtSpot SQL View is a LOGICAL_TABLE too, so it lands among the tables, but its
         # TML is `sql_view` and this tool cannot promote it. Say which ones they are so Select
         # Assets can flag them, instead of 2c refusing them after obj_id Setup and Source Audit.
@@ -311,6 +379,7 @@ class TSClient:
             "model_ids":      all_model_ids,
             "table_ids":      all_table_ids,
             "model_map":      model_map,   # derived model name -> id
+            "names_by_id":    names_by_id, # derived id -> name (exact even when names repeat)
             "table_map":      table_map,   # derived table name -> id
             "leaf_items":     leaf_items,  # exported leaf TML items (for drop previews)
             "model_items":    model_items, # exported model TML items (for drop previews)

@@ -58,6 +58,10 @@ class _Walk(TSClient):
     def _resolve_names(self, names, obj_type="LOGICAL_TABLE"):
         return {n: ("t-ok", "ONE_TO_ONE_LOGICAL") for n in names if n == "fact_open"}
 
+    def _post(self, path, body):      # exact lookups by obj_id / GUID
+        from fake_search import search
+        return search({"t-ok": ("fact_open", "fact_open", "ONE_TO_ONE_LOGICAL")}, body)
+
 
 def test_the_walk_names_what_the_source_refused():
     dep = _Walk().resolve_promotion(model_ids=["m-x", "m-ok"])

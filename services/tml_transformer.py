@@ -66,6 +66,48 @@ def extract_model_refs(doc: dict) -> List[str]:
     return list(set(refs))
 
 
+def _ref(t: dict) -> Optional[dict]:
+    name = t.get("name") or t.get("alias")
+    if not name:
+        return None
+    return {"name": name, "obj_id": t.get("obj_id") or None, "fqn": t.get("fqn") or None}
+
+
+def ref_key(r: dict) -> tuple:
+    """What identifies a reference exactly: its obj_id, else its GUID, else only its name."""
+    return (("obj_id", r["obj_id"]) if r.get("obj_id")
+            else ("fqn", r["fqn"]) if r.get("fqn") else ("name", r["name"]))
+
+
+def _dedupe_refs(refs) -> List[dict]:
+    out = {}
+    for r in refs:
+        if r:
+            out.setdefault(ref_key(r), r)
+    return list(out.values())
+
+
+def extract_model_ref_ids(doc: dict) -> List[dict]:
+    """Like extract_model_refs, but each reference as {name, obj_id, fqn}.
+
+    A name is not an identity: two objects can share one (a table and a SQL View did on a test
+    cluster, and the name lookup took the table). The exported TML also carries the exact obj_id
+    (include_obj_id_ref) or GUID (fqn) of what it references, so resolve by those when present."""
+    tbls = [t for viz in doc.get("liveboard", {}).get("visualizations", [])
+            for t in viz.get("answer", {}).get("tables", [])]
+    tbls += doc.get("answer", {}).get("tables", [])
+    return _dedupe_refs(_ref(t) for t in tbls)
+
+
+def extract_table_ref_ids(doc: dict) -> List[dict]:
+    """Like extract_table_refs, but each reference as {name, obj_id, fqn} (see above)."""
+    typ = _tml_type(doc)
+    if typ not in ("model", "worksheet", "view"):
+        return []
+    node = doc[typ]
+    return _dedupe_refs(_ref(t) for key in ("tables", "model_tables") for t in node.get(key, []))
+
+
 def export_failure(item) -> Optional[str]:
     """ThoughtSpot's reason an object in a TML export came back without its TML, else None.
 
