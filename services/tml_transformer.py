@@ -17,10 +17,17 @@ import re
 import yaml
 from typing import Dict, List, Tuple, Optional
 
+from services.sql_view import rewrite_locations
+
 
 # Top-level TML type keys. A ThoughtSpot View ("view") is a saved search over a model or
 # tables; it promotes like a model: it sits on other objects, and models can sit on it.
-TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "view", "table")
+# A SQL View ("sql_view") is a table defined by a query; it promotes like a table.
+TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "view", "table", "sql_view")
+
+# Transform warning prefix for a SQL View whose query names a table without its catalog: the
+# rewrite can't point it anywhere, so it reads from the target connection's default catalog.
+SQL_UNQUALIFIED = "SQL View names a table without its catalog"
 
 
 # Transform warning for an object whose TML kind this tool does not handle. Such an object is
@@ -214,6 +221,7 @@ def transform_doc(
     column_case_map: Optional[dict] = None,
     connection_map: Optional[dict] = None,
     location_map: Optional[dict] = None,
+    sql_overrides: Optional[dict] = None,
 ) -> Tuple[dict, List[str]]:
     """
     Apply the data-layer transforms to a single TML document dict.
@@ -229,6 +237,12 @@ def transform_doc(
     against a target warehouse column cid. When the two match case-insensitively we recase ONLY
     the physical db_column_name to the target's casing; the logical `name` is left untouched so
     joins, formulas, and visualizations that reference it by name are unaffected.
+
+    A SQL View gets the same three things on its own terms: its connection is remapped, the
+    `catalog.schema` of each table its query reads is rewritten by the same location mapping
+    (or the whole query replaced by `sql_overrides[view name lower]`, the team's own SQL for the
+    target), and each declared `sql_output_column` is recased through column_case_map under the
+    view's name, the `name` models bind to left as it is.
     """
     warnings = []
     db_map    = db_map or {}
@@ -273,6 +287,27 @@ def transform_doc(
                     tgt = cc.get(dbn.strip().lower())
                     if tgt and tgt != dbn:
                         col["db_column_name"] = tgt
+
+    elif typ == "sql_view":
+        obj.pop("fqn", None)
+        _remap_connection(obj, source_connection, target_connection, connection_map)
+        key = (obj.get("name", "") or "").strip().lower()
+        override = (sql_overrides or {}).get(key)
+        if override and override.strip():
+            obj["sql_query"] = override
+        elif isinstance(obj.get("sql_query"), str):
+            obj["sql_query"], _changes, unqualified = rewrite_locations(
+                obj["sql_query"], location_map, db_map, schema_map)
+            for ref in unqualified:
+                warnings.append(f"{SQL_UNQUALIFIED}: {ref}")
+        cc = column_case_map.get(key)
+        if cc:
+            for col in obj.get("sql_view_columns", []) or []:
+                out = col.get("sql_output_column")
+                if out:
+                    tgt = cc.get(out.strip().lower())
+                    if tgt and tgt != out:
+                        col["sql_output_column"] = tgt
 
     elif typ in ("model", "worksheet"):
         # Model references tables by name + fqn; strip fqn so import resolves by obj_id.
@@ -327,6 +362,7 @@ def transform_items(
     column_case_map: Optional[dict] = None,
     connection_map: Optional[dict] = None,
     location_map: Optional[dict] = None,
+    sql_overrides: Optional[dict] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """
     Transform a list of raw API items (each with 'edoc' string + 'info' dict).
@@ -343,7 +379,7 @@ def transform_items(
 
         doc, warns = transform_doc(doc, source_connection, target_connection,
                                    db_map, schema_map, table_remap, column_case_map,
-                                   connection_map, location_map)
+                                   connection_map, location_map, sql_overrides)
         for w in warns:
             all_warnings.append({"object": name, "issue": w})
 
@@ -390,6 +426,9 @@ def items_to_files(items: List[dict]) -> Dict[str, str]:
         "liveboard": "liveboards",
         "answer":    "answers",
         "table":     "tables",
+        # A SQL View reads the warehouse directly, like a table, and models sit on it, so it goes
+        # with the tables: validated and imported before the models.
+        "sql_view":  "tables",
     }
     files = {}
     for item in items:

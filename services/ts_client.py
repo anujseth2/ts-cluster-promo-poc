@@ -25,6 +25,7 @@ _RETRY_BACKOFF = (3, 8, 20)   # seconds between attempts
 
 from services.tml_transformer import (extract_model_refs, extract_table_refs, export_failures,
                                       extract_model_ref_ids, extract_table_ref_ids, ref_key)
+from services.sql_view import table_refs
 
 
 METADATA_TYPES = ["LOGICAL_TABLE", "LIVEBOARD", "ANSWER"]
@@ -366,9 +367,8 @@ class TSClient:
                     table_gids.append(gid)
                     sub_by_id[gid] = sub
         all_table_ids = list(dict.fromkeys(sel_tables + table_gids))
-        # A ThoughtSpot SQL View is a LOGICAL_TABLE too, so it lands among the tables, but its
-        # TML is `sql_view` and this tool cannot promote it. Say which ones they are so Select
-        # Assets can flag them, instead of 2c refusing them after obj_id Setup and Source Audit.
+        # A ThoughtSpot SQL View is a LOGICAL_TABLE too, so it lands among the tables and promotes
+        # like one. Say which ones they are so Select Assets can label them.
         unknown = [i for i in sel_tables if i not in sub_by_id]
         if unknown:
             sub_by_id.update(self._subtypes(unknown))
@@ -386,7 +386,7 @@ class TSClient:
             # Objects the source refused to export: their TML, and so what they sit on, is
             # unknown, and they cannot be promoted. Named here so the page can say why.
             "export_errors":  export_failures(leaf_items + model_items),
-            "sql_views":      sql_views,   # table ids that are SQL Views (not promotable)
+            "sql_views":      sql_views,   # table ids that are SQL Views
             "missing_models": sorted(model_names - set(model_map)),
             "missing_tables": sorted(table_names - set(table_map) - set(model_map)),
         }
@@ -571,6 +571,19 @@ class TSClient:
                     "connection": (t.get("connection") or {}).get("name", ""),
                     "db": t.get("db", ""), "schema": t.get("schema", ""),
                     "db_table": t.get("db_table", "")}
+            # A SQL View reads its tables in its query: one entry per table that names its
+            # catalog, so the view's catalogs and schemas are mapped with the tables'.
+            v = d.get("sql_view") or {}
+            if v.get("name"):
+                for r in table_refs(v.get("sql_query") or ""):
+                    if not (r["catalog"] and r["schema"]):
+                        continue
+                    key = f"{v['name']}::sql::{r['catalog']}.{r['schema']}.{r['table']}".lower()
+                    out[key] = {
+                        "id": (it.get("info") or {}).get("id", ""), "name": v["name"],
+                        "connection": (v.get("connection") or {}).get("name", ""),
+                        "db": r["catalog"], "schema": r["schema"], "db_table": r["table"],
+                        "sql_view": True}
         return out
 
     def list_connection_names(self) -> list:

@@ -24,6 +24,7 @@ from services.tml_transformer import (
     feedback_key,
     filter_feedback,
     unpromotable_objects,
+    SQL_UNQUALIFIED,
 )
 from services.resolution_apply import (
     CLEANUP_CACHE_KEYS, record_drop, recase_map, collect_ticks, bundle_part, remember, settle,
@@ -61,6 +62,8 @@ from services.joins import (
     describe_join_block,
 )
 from services import team_choices
+from services.sql_view import (rewrite_locations, sources as sql_sources, output_columns,
+                               names_output)
 from services.connection_map import (
     connections_in, saved_map, effective_map, unmapped as unmapped_connections, target_for,
     saved_locations, locations_by_connection, target_copies, effective_locations,
@@ -1138,12 +1141,124 @@ def _name_slug(name: str) -> str:
 # ── Clients (cached per session) ──────────────────────────────────────────────
 
 def _sql_views_md(names) -> str:
-    """Select Assets: ticked SQL Views, which this tool can't promote."""
-    return (f"**{len(names)} SQL View(s) can't be promoted by this tool:** "
+    """Select Assets: the ticked SQL Views, and what promoting one involves."""
+    return (f"**{len(names)} SQL View(s) in this promotion:** "
             + ", ".join(f"`{n}`" for n in names)
-            + ". Untick to continue. If the target already has it, the model binds to that copy "
-              "and nothing is dropped. If not, it is pruned out of the model, and you'll see "
-              "what that drops before you confirm.")
+            + ". Each is promoted like a table. Its query is pointed at the target's catalog and "
+              "schema (the same mapping as the tables, in the sidebar), and its columns are checked "
+              "against what the query returns there. TML Validation shows each query before and "
+              "after.")
+
+
+def _sql_view_docs(items) -> dict:
+    """{view name: sql_view node} for the SQL Views among `items`."""
+    out = {}
+    for it in items or []:
+        v = _parse_edoc(it.get("edoc", "{}")).get("sql_view")
+        if isinstance(v, dict) and v.get("name"):
+            out[v["name"]] = v
+    return out
+
+
+def _render_sql_views(items) -> None:
+    """TML Validation: each SQL View's query on the source and as it ships, what was rewritten,
+    what needs a person, and where to give the view its own SQL for the target."""
+    shipped = _sql_view_docs(items)
+    if not shipped:
+        return
+    source = _sql_view_docs(st.session_state.get("_source_raw_items") or [])
+    notes = st.session_state.get("_sqlv_notes") or {}
+    overrides = dict(_tcfg().get("sql_view_overrides") or {})
+    lmap = st.session_state.get("_export_loc_map") or {}
+    cfg = _tcfg()
+    st.markdown(f"#### SQL Views ({len(shipped)})")
+    st.caption("A SQL View's query runs on the target's warehouse. Each table it reads is pointed "
+               "at the target's catalog and schema by the mapping in the sidebar, and each "
+               "declared column is checked against the names the query returns there.")
+    for name in sorted(shipped):
+        v, src = shipped[name], source.get(name) or {}
+        src_sql, tgt_sql = src.get("sql_query") or "", v.get("sql_query") or ""
+        key = name.strip().lower()
+        has_override = bool((overrides.get(key) or "").strip())
+        note = notes.get(name) or {}
+        _, changes, unqualified = rewrite_locations(src_sql, lmap, cfg.get("db_map", {}),
+                                                    cfg.get("schema_map", {}))
+        before = {(c.get("name") or "").lower(): c for c in src.get("sql_view_columns") or []}
+        after = {(c.get("name") or "").lower(): c for c in v.get("sql_view_columns") or []}
+        dropped = [before[k].get("name") for k in before if k not in after]
+        recased = [f"{c.get('sql_output_column')} → {after[k].get('sql_output_column')}"
+                   for k, c in before.items() if k in after
+                   and c.get("sql_output_column") != after[k].get("sql_output_column")]
+        still = [d for d in dropped
+                 if names_output(tgt_sql, before[d.lower()].get("sql_output_column") or d)]
+        review = []
+        if not has_override:
+            review += [f"`{r}` names no catalog, so it reads from the target connection's default "
+                       "catalog. Check that's right, or give the view its own SQL below."
+                       for r in unqualified]
+        review += [f"`{n}` was dropped from the view but its query still uses it, so the query "
+                   "is unchanged there. Give the view its own SQL below." for n in still]
+        review += [f"Couldn't read `{e}`" for e in note.get("errors") or []]
+        review += [f"Query names `{c}`, which isn't on the target. Drop `{o}` in the missing "
+                   "columns below, or give the view its own SQL." for o, c in
+                   (note.get("missing") or {}).items()
+                   if not has_override and names_output(tgt_sql, o)]
+        if note.get("read") and note.get("untraced"):
+            checked = ("Columns not checked against the target: "
+                       + "; ".join(note["untraced"]) + ". Validation still checks them.")
+        elif note.get("read"):
+            checked = "Columns checked against what the query returns on the target."
+        else:
+            checked = ("Columns not read from the target here (no target Databricks read is "
+                       "set up). Validation checks them.")
+        label = name + (" · own SQL for the target" if has_override
+                        else f" · {len(changes)} reference(s) rewritten" if changes else "")
+        label += " · ⚠ needs review" if review else ""
+        with st.expander(label, expanded=bool(review)):
+            if has_override:
+                st.info("Ships the team's own SQL for the target (below), not the rewritten "
+                        "source query.")
+            elif changes:
+                st.markdown("**Rewritten:** " + "; ".join(f"`{c['from']}` → `{c['to']}`"
+                                                          for c in changes))
+            else:
+                st.markdown("**Rewritten:** nothing (the mapping leaves its catalogs and "
+                            "schemas as they are).")
+            if recased:
+                st.markdown("**Recased:** " + ", ".join(f"`{r}`" for r in recased))
+            if dropped:
+                st.markdown("**Dropped:** " + ", ".join(f"`{d}`" for d in dropped))
+            for r in review:
+                st.warning(r)
+            st.caption(checked)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.caption("On the source")
+                st.code(src_sql, language="sql")
+            with c2:
+                st.caption("As it ships to the target")
+                st.code(tgt_sql, language="sql")
+            _k = f"sqlv_over::{team_name}::{key}"
+            new = st.text_area("SQL for the target (saved for this team and direction)",
+                               value=overrides.get(key) or tgt_sql, key=_k, height=140)
+            b1, b2 = st.columns(2)
+            if b1.button("Use this SQL for the target", key=f"{_k}::save",
+                         disabled=not new.strip() or (has_override and new == overrides.get(key))):
+                overrides[key] = new
+                teams[team_name] = save_for_direction(teams[team_name], _direction(), _LEGACY,
+                                                      {"sql_view_overrides": overrides})
+                save_teams(teams)
+                st.session_state._conn_dirty = True   # prepare the bundle again with it
+                st.rerun()
+            if has_override and b2.button("Go back to the rewritten source query",
+                                          key=f"{_k}::clear"):
+                overrides.pop(key, None)
+                teams[team_name] = save_for_direction(teams[team_name], _direction(), _LEGACY,
+                                                      {"sql_view_overrides": overrides})
+                save_teams(teams)
+                st.session_state.pop(_k, None)
+                st.session_state._conn_dirty = True
+                st.rerun()
 
 
 def _export_refused_md(errs) -> str:
@@ -1661,6 +1776,48 @@ def _prepare_bundle():
                     st.write(f"   warehouse casing resolved for {_ok}/{len(_dbg)} table(s).")
                 except Exception as _e:
                     st.write(f"   ⚠ direct warehouse casing skipped: {str(_e)[:150]}")
+            # SQL Views: the names each view's query will return on the TARGET. The query is the
+            # one that ships (the team's own SQL for the target, else the source's with its
+            # catalog.schema rewritten), and its source tables are read the same direct way. The
+            # result is the view's entry in the warehouse map, so the missing-column and recasing
+            # checks cover its declared columns as they do a table's. Databricks only: the rules for
+            # which name comes back (as written, or the table's casing for a `*`) are Databricks'.
+            # A view whose names can't all be worked out gets no entry, and is left to validation.
+            _sqlv_over = {k.strip().lower(): v for k, v
+                          in (_tcfg().get("sql_view_overrides") or {}).items() if (v or "").strip()}
+            _sqlv_notes = {}
+            for it in items:
+                _v = _parse_edoc(it.get("edoc", "{}")).get("sql_view") or {}
+                if not _v.get("name"):
+                    continue
+                _vk = _v["name"].strip().lower()
+                _tsql = (_sqlv_over.get(_vk)
+                         or rewrite_locations(_v.get("sql_query") or "", _lmap, _dbm, _scm)[0])
+                _note = {"untraced": [], "missing": {}, "read": False, "errors": []}
+                if _dbx_host and _dbx_wh and _dbx_tok:
+                    if not _sqlv_notes:
+                        st.write("②c Reading what each SQL View's query returns on the target…")
+                    _srcs = [x for x in sql_sources(_tsql) if x["catalog"] and x["schema"]]
+                    _dbg = []
+                    try:
+                        from services.databricks_direct import hive_column_cases
+                        _reads = hive_column_cases(
+                            _dbx_host, _dbx_wh, _dbx_tok,
+                            [{"name": f"{_vk}::{x['index']}", "database": x["catalog"],
+                              "schema": x["schema"], "table": x["table"]} for x in _srcs],
+                            opt_env("TS_PROXY"), debug=_dbg)
+                    except Exception as _e:
+                        _reads = {}
+                        _note["errors"].append(str(_e)[:200])
+                    _note["errors"] += [f"{d.get('fqn')}: {d.get('error') or d.get('state')}"
+                                        for d in _dbg if d.get("state") != "SUCCEEDED"]
+                    _r = output_columns(_tsql, lambda ix: _reads.get(f"{_vk}::{ix}"))
+                    _note.update(untraced=_r["untraced"], missing=_r["missing"], read=True)
+                    if _r["complete"]:
+                        _hive[_vk] = dict(_r["outputs"])
+                        column_case_map.setdefault(_vk, {}).update(_r["outputs"])
+                _sqlv_notes[_v["name"]] = _note
+            st.session_state._sqlv_notes = _sqlv_notes
             st.session_state._column_case_map = column_case_map
             # The TARGET warehouse is read HERE, at export (the direct hive read that actually works
             # on GSK — the old connection/search "Verify" button 504'd on hive and was redundant with
@@ -1703,6 +1860,7 @@ def _prepare_bundle():
                 column_case_map=applied_case_map,
                 connection_map=_cmap,
                 location_map=_lmap,
+                sql_overrides=_sqlv_over,
             )
             # Prune any tables the user chose to drop out of the model (not-on-target excludes).
             prune = st.session_state.get("prune_tables", set())
@@ -2358,9 +2516,8 @@ if step == 0:
                 st.error(_export_refused_md(dep["export_errors"]))
             _sqlv_in = [id2name.get(i, i) for i in dep["table_ids"]
                         if i in _sqlv and i not in excluded]
-            st.session_state._sql_views_selected = _sqlv_in
             if _sqlv_in:
-                st.error(_sql_views_md(_sqlv_in))
+                st.info(_sql_views_md(_sqlv_in))
             missing = dep["missing_models"] + dep["missing_tables"]
             if missing:
                 st.warning("Unresolved on the source cluster: "
@@ -2381,14 +2538,9 @@ if step == 0:
 
     _refused = (st.session_state.get("dep_info") or {}).get("export_errors") \
         if st.session_state.get("selected_ids") else None
-    _sqlv_sel = st.session_state.get("_sql_views_selected") \
-        if st.session_state.get("selected_ids") else None
-    can_next = (bool(st.session_state.get("selected_ids")) and not unsafe and not _refused
-                and not _sqlv_sel)
+    can_next = (bool(st.session_state.get("selected_ids")) and not unsafe and not _refused)
     if _refused:
         hint = "The source refused to export some objects (named above)."
-    elif _sqlv_sel:
-        hint = "Untick the SQL View(s) named above to continue."
     elif unsafe:
         hint = ("Some excluded objects are missing on the target — re-include them, "
                 "acknowledge the drop, or add them to the target first.")
@@ -2459,13 +2611,18 @@ elif step == 1:
                 dev_table_refs = {}   # {table_name: obj_id}
                 dev_model_refs = {}   # {model_or_view_name: obj_id}
                 dev_view_names = set()   # which of those are views (listed as "view")
+                dev_sqlv_names = set()   # which tables are SQL Views (listed as "SQL view")
                 dev_leaf_refs  = {}   # {leaf_name: (kind, obj_id)}  kind in liveboard|answer
                 for item in items:
                     doc = _parse_edoc(item.get("edoc", "{}"))
-                    if "table" in doc:
-                        tname = doc["table"].get("name")
-                        if tname:
-                            dev_table_refs[tname] = doc.get("obj_id", "")
+                    # A SQL View is a LOGICAL_TABLE on the target too: aligned like a table.
+                    for tk in ("table", "sql_view"):
+                        if tk in doc:
+                            tname = doc[tk].get("name")
+                            if tname:
+                                dev_table_refs[tname] = doc.get("obj_id", "")
+                                if tk == "sql_view":
+                                    dev_sqlv_names.add(tname)
                     # A view is matched on the target like a model: by name, as a LOGICAL_TABLE.
                     for mk in ("model", "worksheet", "view"):
                         if mk in doc:
@@ -2518,7 +2675,9 @@ elif step == 1:
                 table_rows = []
                 for kind, refs in (("table", dev_table_refs), ("model", dev_model_refs)):
                     for oname, dev_oid in refs.items():
-                        k = "view" if kind == "model" and oname in dev_view_names else kind
+                        k = ("view" if kind == "model" and oname in dev_view_names
+                             else "SQL view" if kind == "table" and oname in dev_sqlv_names
+                             else kind)
                         table_rows.append(_row(oname, k, dev_oid, prod_by_name.get(oname)))
                 for lname, (lk, dev_oid) in dev_leaf_refs.items():
                     table_rows.append(_row(lname, lk, dev_oid, prod_leaf.get(lname)))
@@ -2615,7 +2774,7 @@ elif step == 1:
     table_rows = st.session_state.get("table_alignment", [])
     if table_rows:
         st.divider()
-        st.markdown("#### obj_id alignment — tables, models, views, liveboards & answers (source → target)")
+        st.markdown("#### obj_id alignment — tables, SQL views, models, views, liveboards & answers (source → target)")
         misaligned  = [r for r in table_rows if r["state"] == "mismatch"]
         will_create = [r for r in table_rows if r["state"] == "create"]
         if misaligned:
@@ -2645,7 +2804,7 @@ elif step == 1:
                 to_fix, not_found = [], []
                 for r in misaligned:
                     oname, kind = r["object"], r["kind"]
-                    if kind == "table":
+                    if kind in ("table", "SQL view"):
                         dev_oid, prod_obj = dev_table_refs.get(oname, ""), prod_by_name.get(oname)
                     elif kind in ("model", "view"):
                         dev_oid, prod_obj = dev_model_refs.get(oname, ""), prod_by_name.get(oname)
@@ -2757,6 +2916,47 @@ elif step == 2:
             # not the bundle, so a drop doesn't stale it. The findings below recompute against the
             # updated bundle, so the resolved rows drop off while the section stays visible (no
             # collapse back to the "Read source warehouse" button).
+
+        # ── SQL Views: run each view's own query on the source, unchanged ──
+        _src_sqlv = {}
+        for _it in st.session_state.get("_source_raw_items") or []:
+            _v = _parse_edoc(_it.get("edoc", "{}")).get("sql_view") or {}
+            if _v.get("name"):
+                _src_sqlv[_v["name"]] = _it
+        if _src_sqlv:
+            _vh, _vb = st.columns([3, 2])
+            with _vh:
+                st.markdown("**SQL Views on the source**")
+                st.caption("ThoughtSpot runs each view's query, unchanged, on the source warehouse "
+                           "through the view's own connection. A view that fails here would fail "
+                           "on the target too, so fix it on the source first. Nothing is changed.")
+            with _vb:
+                if st.button(f"Check {len(_src_sqlv)} SQL View(s) on the source",
+                             key="sqlv_src_check"):
+                    with st.spinner("Running each SQL View's query on the source… a cold "
+                                    "warehouse can take a minute or two."):
+                        try:
+                            _res = source_client().import_tml(
+                                [it["edoc"] for it in _src_sqlv.values()], policy="VALIDATE_ONLY")
+                            st.session_state._sqlv_src_check = {
+                                r.get("name") or "?": (r.get("status") or "?",
+                                                       _humanize(r.get("error") or ""))
+                                for r in _res}
+                        except Exception as _e:
+                            st.session_state._sqlv_src_check = {
+                                "(the check itself)": ("ERROR", friendly_error(str(_e))[2])}
+            _chk = {k: v for k, v in (st.session_state.get("_sqlv_src_check") or {}).items()
+                    if k in _src_sqlv or k.startswith("(")}
+            if _chk:
+                _bad = {k: v for k, v in _chk.items() if v[0] != "OK"}
+                if _bad:
+                    st.error(f"{len(_bad)} of {len(_chk)} SQL View(s) fail on the source:")
+                else:
+                    st.success(f"All {len(_chk)} SQL View(s) run on the source.")
+                st.dataframe(pd.DataFrame([{"SQL View": k, "Result": v[0], "Error": v[1]}
+                                           for k, v in sorted(_chk.items())]),
+                             hide_index=True, use_container_width=True)
+            st.divider()
 
         # ── Read the SOURCE warehouse (columns, casing, types) in one pass ──
         _sh, _sb = st.columns([3, 2])
@@ -3160,10 +3360,13 @@ elif step == 3:
                      + ", ".join(f"**{n}**" for n in _unprom)
                      + ". Validation can't pass while they are selected. Leave them out on "
                      "Select Assets to promote the rest.")
-        _other_w = [w for w in warnings if w.get("object") not in _unprom]
+        # A SQL View's notes are shown with its query, in the SQL Views panel below.
+        _other_w = [w for w in warnings if w.get("object") not in _unprom
+                    and not str(w.get("issue", "")).startswith(SQL_UNQUALIFIED)]
         if _other_w:
             st.warning(f"{len(_other_w)} transform warning(s): "
                        + "; ".join(f"{w['object']}: {w['issue']}" for w in _other_w))
+        _render_sql_views(transformed_items)
         ps = st.session_state.get("prune_summary")
         if ps and ps.get("tables"):
             st.info(f"Pruned {ps['tables']} table(s) out of the model — dropped "
@@ -6035,7 +6238,8 @@ elif step == 4:
                     promo_types = set()
                     for _it in filtered_items:
                         _d = _parse_edoc(_it.get("edoc", "{}"))
-                        if "table" in _d or "model" in _d or "worksheet" in _d or "view" in _d:
+                        if ("table" in _d or "sql_view" in _d or "model" in _d
+                                or "worksheet" in _d or "view" in _d):
                             promo_types.add("LOGICAL_TABLE")
                         if "liveboard" in _d:
                             promo_types.add("LIVEBOARD")
@@ -6164,6 +6368,7 @@ elif step == 5:
         # type we know from the promotion bundle (Table / Model / Liveboard / Answer).
         def _friendly(d):
             if "table" in d:                       return "Table"
+            if "sql_view" in d:                    return "SQL View"
             if "model" in d or "worksheet" in d:   return "Model"
             if "view" in d:                        return "View"
             if "liveboard" in d:                   return "Liveboard"
@@ -6174,12 +6379,14 @@ elif step == 5:
         for it in st.session_state.get("transformed_items", []):
             d = _parse_edoc(it.get("edoc", "{}"))
             ft = _friendly(d)
-            for k in ("table", "model", "worksheet", "view", "liveboard", "answer"):
+            for k in ("table", "sql_view", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     type_by_name[node["name"]] = ft
                     if k in ("table", "model", "worksheet"):
                         extra = f"{len(node.get('columns', []) or [])} cols"
+                    elif k == "sql_view":
+                        extra = f"{len(node.get('sql_view_columns', []) or [])} cols"
                     elif k == "view":
                         extra = f"{len(node.get('view_columns', []) or [])} cols"
                     elif k == "liveboard":

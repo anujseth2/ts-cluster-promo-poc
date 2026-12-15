@@ -38,6 +38,8 @@ import json
 import re
 from typing import Dict, List, Tuple
 
+from services.sql_view import names_output, physical_table, remove_output
+
 from services.table_matcher import column_signature, compare_columns
 
 _MISSING_WH = re.compile(r"External column with name:\s*(\S+?)\s+does not exist in connection\s+(.+?)\.", re.I)
@@ -761,8 +763,8 @@ def table_cleanup_findings(items, source_items=None):
             doc = _parse_edoc(item)
         except Exception:
             continue
-        t = doc.get("table")
-        if t and t.get("name") and t.get("columns") is not None and len(t["columns"]) == 0:
+        t, _ck, _ = physical_table(doc)
+        if t and t.get("name") and t.get(_ck) is not None and len(t[_ck]) == 0:
             nm = t["name"]
             empty[nm.lower()] = {"kind": "drop_table", "object": nm, "table": nm, "reason": "empty",
                                  "error": (f"Table '{nm}' has no columns left after drops — it "
@@ -821,7 +823,7 @@ def prune_tables_whole(items, table_names):
     pruned, summary = drop_tables(items, table_names)
     out = []
     for it in pruned:
-        t = (_parse_edoc(it) or {}).get("table")
+        t = physical_table(_parse_edoc(it) or {})[0]
         if t and (t.get("name") or "").strip().lower() in names:
             continue
         out.append(it)
@@ -997,7 +999,9 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
             doc = _parse_edoc(item)
         except Exception:  # malformed edoc — skip, don't crash the diff
             continue
-        t = (doc or {}).get("table")
+        # A SQL View's map entry is the set of names its query returns on the target (see
+        # sql_view.output_columns), so a declared column outside it is missing in the same sense.
+        t, _ck, _pk = physical_table(doc or {})
         if not t or not t.get("name"):
             continue
         key = t["name"].strip().lower()
@@ -1007,8 +1011,9 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
             wh = fallback_map.get(key)
         if not wh:
             continue  # warehouse couldn't be read and no fallback -> cannot assert anything
-        for c in t.get("columns", []) or []:
-            dbn = (c.get("db_column_name") or c.get("name") or "").strip()
+        _sql = t.get("sql_query") if _ck == "sql_view_columns" else None
+        for c in t.get(_ck, []) or []:
+            dbn = (c.get(_pk) or c.get("name") or "").strip()
             if not dbn or dbn.lower() in wh:
                 continue
             db, sch = t.get("db", ""), t.get("schema", "")
@@ -1025,6 +1030,10 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
                 f["caveat"] = ("could not read the warehouse for this table — based on the target's "
                                "modeled columns, so a column that exists in the warehouse but isn't "
                                "modeled could show here. Verify before dropping.")
+            elif _sql and names_output(_sql, dbn) and remove_output(_sql, dbn) is None:
+                f["caveat"] = ("the SQL View's query uses this column beyond its select list (a "
+                               "join, a filter, an expression), so dropping it can't take it out of "
+                               "the query. Give the view its own SQL for the target instead.")
             findings.append(f)
     return findings
 
@@ -1105,13 +1114,13 @@ def recased_columns(source_items, shipped_items):
         out = {}
         for it in items or []:
             try:
-                t = (_parse_edoc(it) or {}).get("table") or {}
+                t, _ck, _pk = physical_table(_parse_edoc(it) or {})
             except Exception:
                 continue
-            if t.get("name"):
+            if t and t.get("name"):
                 out[t["name"].strip().lower()] = (t["name"], {
-                    (c.get("name") or "").strip().lower(): c.get("db_column_name") or ""
-                    for c in t.get("columns", []) or []})
+                    (c.get("name") or "").strip().lower(): c.get(_pk) or ""
+                    for c in t.get(_ck, []) or []})
         return out
     src, shipped = _cols(source_items), _cols(shipped_items)
     events = []
@@ -1139,7 +1148,7 @@ def warehouse_case_findings(items, cdw_map, fallback_map=None, connection=""):
             doc = _parse_edoc(item)
         except Exception:
             continue
-        t = (doc or {}).get("table")
+        t, _ck, _pk = physical_table(doc or {})
         if not t or not t.get("name"):
             continue
         key = t["name"].strip().lower()
@@ -1149,8 +1158,8 @@ def warehouse_case_findings(items, cdw_map, fallback_map=None, connection=""):
             wh = fallback_map.get(key)
         if not wh:
             continue
-        for c in t.get("columns", []) or []:
-            dbn = (c.get("db_column_name") or "").strip()
+        for c in t.get(_ck, []) or []:
+            dbn = (c.get(_pk) or "").strip()
             actual = wh.get(dbn.lower()) if dbn else None
             if not actual or actual == dbn:
                 continue
@@ -1427,6 +1436,20 @@ def drop_columns(items, columns):
     # the surfacing model column is removed, inside the fixpoint loop.)
     all_docs = [_parse_edoc(it) for it in items]
     removed = set(targets) | _resolve_display_names(all_docs, targets)
+    # A qualified drop names the column the way the warehouse checks do, by its PHYSICAL name
+    # (db_column_name, or a SQL View's sql_output_column), but a model's column_id points at the
+    # table column's LOGICAL name. Where the two differ ("Region Name" over Region_Name), add the
+    # logical name too, or the table column goes and the model column is left pointing at nothing.
+    for _d in all_docs:
+        _t, _ck, _pk = physical_table(_d)
+        if not _t:
+            continue
+        _tl = (_t.get("name") or "").strip().lower()
+        for _c in _t.get(_ck) or []:
+            _phys = (_c.get(_pk) or "").strip().lower()
+            _logical = (_c.get("name") or "").strip().lower()
+            if _phys and _logical and (_tl, _phys) in removed_qual:
+                removed_qual.add((_tl, _logical))
 
     man = {"columns": 0, "joins": 0, "formulas": [], "vizzes": 0,
            "column_names": [], "join_names": []}   # names: so a drop can be itemized, not just counted
@@ -1508,21 +1531,32 @@ def drop_columns(items, columns):
                     man["joins"] += len(mt["joins"]) - len(_kept_j)
                     mt["joins"] = _kept_j
 
-        t = doc.get("table")
-        if t and t.get("columns") is not None:
+        t, _ck, _pk = physical_table(doc)
+        if t and t.get(_ck) is not None:
             _tl = (t.get("name", "") or "").strip().lower()
             def _drop_phys(c):
                 nm = (c.get("name", "") or "").lower()
-                dbn = (c.get("db_column_name", "") or "").lower()
+                dbn = (c.get(_pk, "") or "").lower()
                 if nm in targets or dbn in targets:
                     return True   # bare name — any table
                 return (_tl, nm) in removed_qual or (_tl, dbn) in removed_qual   # qualified — this table
-            _keep_t = [c for c in t["columns"] if not _drop_phys(c)]
-            for c in t["columns"]:
+            _keep_t = [c for c in t[_ck] if not _drop_phys(c)]
+            for c in t[_ck]:
                 if c not in _keep_t:
-                    man["column_names"].append(f"{t.get('name','')}.{c.get('name') or c.get('db_column_name','')}")
-            man["columns"] += len(t["columns"]) - len(_keep_t)
-            t["columns"] = _keep_t
+                    man["column_names"].append(f"{t.get('name','')}.{c.get('name') or c.get(_pk,'')}")
+                    # A SQL View's column that a select item returns comes out of the query too,
+                    # when that is safe; one from a `*` needs nothing (an extra output is allowed).
+                    # Otherwise the query keeps it, and the drop report says so.
+                    _out = c.get(_pk) or c.get("name") or ""
+                    _sql = t.get("sql_query") if _ck == "sql_view_columns" else None
+                    if _sql and names_output(_sql, _out):
+                        _new = remove_output(_sql, _out)
+                        if _new is None:
+                            man.setdefault("sql_kept", []).append(f"{t.get('name','')}.{_out}")
+                        else:
+                            t["sql_query"] = _new
+            man["columns"] += len(t[_ck]) - len(_keep_t)
+            t[_ck] = _keep_t
 
         lb = doc.get("liveboard")
         if lb and lb.get("visualizations") is not None:
@@ -2076,16 +2110,16 @@ def recase_columns(items, case_map):
     out, n = [], 0
     for item in items:
         doc = _parse_edoc(item)
-        t = doc.get("table")
-        if t and t.get("columns"):
+        t, _ck, _pk = physical_table(doc)
+        if t and t.get(_ck):
             cc = case_map.get((t.get("name", "") or "").strip().lower())
             if cc:
-                for col in t["columns"]:
-                    dbn = col.get("db_column_name")
+                for col in t[_ck]:
+                    dbn = col.get(_pk)
                     if dbn:
                         tgt = cc.get(dbn.strip().lower())
                         if tgt and tgt != dbn:
-                            col["db_column_name"] = tgt
+                            col[_pk] = tgt
                             n += 1
         out.append({**item, "edoc": json.dumps(doc)})
     return out, n

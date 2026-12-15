@@ -1,10 +1,8 @@
-"""A ThoughtSpot SQL View is flagged on Select Assets, where it can still be left out.
+"""A ThoughtSpot SQL View is labelled on Select Assets and promotes like a table.
 
-Seen on a customer cluster 2026-12-12: a model sat on a SQL View. The walk filed the view among
-the tables, so Select Assets listed it as a "table" that would be "pruned out of the model" if
-left out, and Next was open. Its TML is `sql_view`, which this tool cannot promote, so the run
-only stopped at TML Validation, after obj_id Setup and Source Audit, with the view named as
-"of a kind this tool can't promote".
+A model can sit on a SQL View. The walk files the view among the tables, so Select Assets lists it
+in the promotion set as a "SQL view", says what promoting one involves, and lets it be ticked or
+left out like any table.
 """
 import json
 
@@ -83,12 +81,13 @@ def _kinds(p):
     raise AssertionError("no promotion table on the page")
 
 
-def test_select_assets_names_a_ticked_sql_view_and_keeps_next_locked(tmp_path, monkeypatch):
+def test_select_assets_names_a_ticked_sql_view_and_lets_it_through(tmp_path, monkeypatch):
     p = _select_assets(tmp_path, monkeypatch, on_target=set())
     assert _kinds(p) == {"Peer Model": "model", "fact_peer": "table",
                          "Peer SQL View": "SQL view"}
-    assert "1 SQL View(s) can't be promoted by this tool:** `Peer SQL View`" in p.texts()
-    assert p.button("next_0").disabled
+    assert "1 SQL View(s) in this promotion:** `Peer SQL View`" in p.texts()
+    assert not p.button("next_0").disabled
+    assert p.state("selected_ids") == ["m-1", "t-1", "v-1"]
 
 
 def test_left_out_and_already_on_the_target_it_binds_and_next_opens(tmp_path, monkeypatch):
@@ -96,7 +95,7 @@ def test_left_out_and_already_on_the_target_it_binds_and_next_opens(tmp_path, mo
                        on_target={"Peer Model", "fact_peer", "Peer SQL View"})
     p.at.session_state["promo_selected"] = {"m-1", "t-1"}
     p.run()
-    assert "SQL View(s) can't be promoted" not in p.texts()
+    assert "SQL View(s) in this promotion" not in p.texts()
     assert "binds to the target's copy, nothing is dropped: `Peer SQL View`" in p.texts()
     assert not p.button("next_0").disabled
     assert p.state("selected_ids") == ["m-1", "t-1"]
@@ -106,7 +105,7 @@ def test_left_out_and_not_on_the_target_it_goes_through_the_prune_gate(tmp_path,
     p = _select_assets(tmp_path, monkeypatch, on_target={"fact_peer"})
     p.at.session_state["promo_selected"] = {"m-1", "t-1"}
     p.run()
-    assert "SQL View(s) can't be promoted" not in p.texts()
+    assert "SQL View(s) in this promotion" not in p.texts()
     assert "Dropping 1 table(s) from the model" in p.texts()
     assert p.button("next_0").disabled, "not until the drop is acknowledged"
     p.button("ack_prune_all").click()

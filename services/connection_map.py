@@ -15,12 +15,12 @@ def _doc(edoc):
 
 
 def connections_in(items) -> list:
-    """Every connection name the exported content actually uses (tables, and the model table
-    entries that carry one), sorted. Variable tokens (${...}) are left to the variable system."""
+    """Every connection name the exported content actually uses (tables, SQL Views, and the model
+    table entries that carry one), sorted. Variable tokens (${...}) are left to the variable system."""
     names = set()
     for it in items or []:
         d = _doc(it.get("edoc"))
-        refs = [d.get("table") or {}]
+        refs = [d.get("table") or {}, d.get("sql_view") or {}]
         for key in ("model", "worksheet"):
             obj = d.get(key) or {}
             refs += list(obj.get("model_tables") or []) + list(obj.get("tables") or [])
