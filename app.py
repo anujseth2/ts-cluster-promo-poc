@@ -1199,9 +1199,11 @@ def _render_sql_views(items) -> None:
         review += [f"`{n}` was dropped from the view but its query still uses it, so the query "
                    "is unchanged there. Give the view its own SQL below." for n in still]
         review += [f"Couldn't read `{e}`" for e in note.get("errors") or []]
-        review += [f"Query names `{c}`, which isn't on the target. Drop `{o}` in the missing "
-                   "columns below, or give the view its own SQL." for o, c in
-                   (note.get("missing") or {}).items()
+        _declared = {(c.get("sql_output_column") or "").lower(): c.get("sql_output_column")
+                     for c in v.get("sql_view_columns") or []}
+        review += [f"Query names `{c}`, which isn't on the target. Drop "
+                   f"`{_declared.get(o) or o}` in the missing columns below, or give the view its "
+                   "own SQL." for o, c in (note.get("missing") or {}).items()
                    if not has_override and names_output(tgt_sql, o)]
         if note.get("read") and note.get("untraced"):
             checked = ("Columns not checked against the target: "
@@ -4172,6 +4174,8 @@ elif step == 3:
             dangling     = [f for f in findings if f["kind"] == "dangling_ref"]
             drop_table_find = [f for f in findings if f["kind"] == "drop_table"]
             join_unres   = [f for f in findings if f["kind"] == "join_unresolved"]
+            sqlv_cols    = [f for f in findings if f["kind"] == "sql_view_columns_not_returned"]
+            sqlv_fail    = [f for f in findings if f["kind"] == "sql_view_query_failed"]
             model_col_bad = [f for f in findings if f["kind"] == "model_column_unresolved"]
             formula_bad  = [f for f in findings if f["kind"] == "formula_broken_ref"]
             # Static check, not only the platform's complaint: a model table whose last surfaced
@@ -4191,6 +4195,7 @@ elif step == 3:
                 "invalid_formula_ids", "dangling_ref", "drop_table", "join_unresolved",
                 "model_column_unresolved", "formula_broken_ref", "model_table_no_columns",
                 "invalid_column_property", "target_permission_denied",
+                "sql_view_columns_not_returned", "sql_view_query_failed",
             }
             other        = [f for f in findings if f["kind"] not in _handled_kinds]
 
@@ -5419,6 +5424,38 @@ elif step == 3:
                 else:
                     st.caption("(ThoughtSpot didn't name the table — apply the drops and re-validate.)")
 
+            # ── SQL Views: what ThoughtSpot said about a view's query on the target ──
+            if sqlv_cols or sqlv_fail:
+                st.markdown("#### SQL View queries on the target")
+                _views = _sql_view_docs(st.session_state.get("transformed_items", []))
+
+                def _owner(f):
+                    # The validate header often says "unknown": name the view whose declared
+                    # columns these are, when exactly one view has them all.
+                    if f.get("object") and f["object"] != "unknown":
+                        return f["object"]
+                    cols = set(f.get("columns") or [])
+                    hits = [n for n, v in _views.items() if cols and cols <= {
+                        c.get("sql_output_column") for c in v.get("sql_view_columns") or []}]
+                    return hits[0] if len(hits) == 1 else (
+                        next(iter(_views)) if len(_views) == 1 else "a SQL View")
+                for _f in sqlv_cols:
+                    st.markdown(f"**{_owner(_f)}** declares "
+                                + ", ".join(f"`{c}`" for c in _f.get("columns") or [])
+                                + " but its query doesn't return them by that name on the target.")
+                if sqlv_cols:
+                    st.caption("Usually the casing (a `*` returns the target table's casing) or a "
+                               "column the target lacks: the recasing and missing-column rows above "
+                               "resolve it once ticked and applied. If neither lists it, give the view "
+                               "its own SQL for the target in the SQL Views panel at the top.")
+                for _f in sqlv_fail:
+                    st.markdown(f"**{_owner(_f)}**: its query failed on the target.")
+                    st.code(_humanize(_f.get("error", "")), language=None)
+                if sqlv_fail:
+                    st.caption("Compare the query as it ships in the SQL Views panel at the top. A "
+                               "catalog, schema, table or column the target doesn't have is the usual "
+                               "cause; fix the mapping in the sidebar, or give the view its own SQL.")
+
             # ── model-column cascade: the table column it needs never got created (downstream) ──
             if model_col_bad:
                 st.markdown("#### Model columns waiting on a table column (downstream)")
@@ -5735,11 +5772,13 @@ elif step == 3:
                 f"**{n}**" for n in st.session_state.unpromotable_objects)
                 + " can't be promoted by this tool, so a clean result would not cover them.")
         elif "validation_ok" in st.session_state:   # validated, and nothing blocking
-            tbls = mdls = views = leaves = 0
+            tbls = sqlvs = mdls = views = leaves = 0
             for i in filtered_items:
                 d = _parse_edoc(i.get("edoc", "{}"))
                 if "table" in d:
                     tbls += 1
+                elif "sql_view" in d:
+                    sqlvs += 1
                 elif "model" in d or "worksheet" in d:
                     mdls += 1
                 elif "view" in d:
@@ -5757,8 +5796,9 @@ elif step == 3:
             # like a discrepancy (the old single figure double-counted on every re-export).
             _total_removed = len(st.session_state.get("dropped_cascade_names", set()) or set())
             dropped_vizs  = st.session_state.get("dropped_vizs_count", 0)
-            msg = (f"Validation passed — {tbls} table(s) + {mdls} model(s)"
-                   + (f" + {views} view(s)" if views else "") + " OK.")
+            msg = (f"Validation passed — {tbls} table(s)"
+                   + (f" + {sqlvs} SQL view(s)" if sqlvs else "")
+                   + f" + {mdls} model(s)" + (f" + {views} view(s)" if views else "") + " OK.")
             if dropped_count:
                 msg += f" {dropped_count} column(s) dropped"
                 if _total_removed > dropped_count:
@@ -6416,7 +6456,7 @@ elif step == 5:
                 expected_fb[it.get("info", {}).get("name", "")] = [
                     e.get("feedback_phrase") for e in (d.get("nls_feedback", {}) or {}).get("feedback", []) or []]
                 continue
-            for k in ("table", "model", "worksheet", "view", "liveboard", "answer"):
+            for k in ("table", "sql_view", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     promoted_objs.append({"name": node["name"], "obj_id": d.get("obj_id", ""),

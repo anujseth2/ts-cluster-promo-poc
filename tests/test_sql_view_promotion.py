@@ -161,3 +161,20 @@ def test_table_coords_lists_each_table_a_view_reads():
     assert coords == {"peer sql view::sql::dev_cat.sales.peer": {
         "id": "v-1", "name": "Peer SQL View", "connection": "Dev Conn", "db": "dev_cat",
         "schema": "sales", "db_table": "peer", "sql_view": True}}
+
+
+def test_thoughtspots_sql_view_errors_are_classified():
+    from services.import_diagnostics import classify_import_errors
+    found = classify_import_errors([
+        {"name": "unknown", "status": "ERROR",
+         "error": "Column name [TXN_KEY, REGION, AMT] is not present in SQL query. <br/>"},
+        {"name": "zz view", "status": "ERROR",
+         "error": "SQL query execution failed: SELECT 1. Error: Error Code: QUERY_EXECUTION_FAILED"}])
+    assert [(f["kind"], f.get("columns")) for f in found] == [
+        ("sql_view_columns_not_returned", ["TXN_KEY", "REGION", "AMT"]),
+        ("sql_view_query_failed", None)]
+
+
+def test_reconcile_looks_sql_views_up_as_tables():
+    from services.reconcile import _TYPE_META
+    assert _TYPE_META["SQL View"] == "LOGICAL_TABLE"

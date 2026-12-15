@@ -88,6 +88,10 @@ _TYPE_CHANGING = re.compile(
 _TABLES_MISSING = re.compile(r"Tables do not exist\.?(.*)$", re.I | re.S)
 # "Attempting to create a table with 0 columns. Not allowed."
 _ZERO_COLUMNS = re.compile(r"Attempting to create a table with 0 columns", re.I)
+# A SQL View: declared columns its query doesn't return (by name, case included), and the query
+# itself failing on the warehouse.
+_SQLV_NOT_RETURNED = re.compile(r"Column name \[([^\]]*)\] is not present in SQL query", re.I)
+_SQLV_QUERY_FAILED = re.compile(r"SQL query execution failed", re.I)
 # "Data type bigint is not valid for column having name HCP_ID and db_column_name HCP_ID."
 # The TML carries a RAW WAREHOUSE type where a TS token belongs. This is the failure mode a realign
 # causes if it ever writes 'bigint' instead of 'INT64', so it is worth naming loudly rather than
@@ -177,6 +181,8 @@ def classify_import_errors(results):
       type_mismatch                -> column, column_fqn, source_type, connection
       viz_error                    -> vizzes[], formulas[], error   (liveboard/answer viz fails to load)
       model_column_unresolved      -> column, model, error   (symptom of the table's own failure)
+      sql_view_columns_not_returned -> columns[], error   (declared, but the view's query doesn't return them)
+      sql_view_query_failed        -> error   (the view's query failed on the warehouse)
       other                        -> error
     """
     findings = []
@@ -321,6 +327,16 @@ def classify_import_errors(results):
             _tbls = [b.strip() for b in _BOLD.findall(_tm.group(1)) if b.strip()]
             findings.append({"kind": "table_missing_on_target", "object": r.get("name"),
                              "tables": _tbls, "error": msg.strip()})
+        _snr = _SQLV_NOT_RETURNED.search(msg)
+        if _snr:
+            matched = True
+            findings.append({"kind": "sql_view_columns_not_returned", "object": r.get("name"),
+                             "columns": [c.strip() for c in _snr.group(1).split(",") if c.strip()],
+                             "error": msg.strip()})
+        elif _SQLV_QUERY_FAILED.search(msg):
+            matched = True
+            findings.append({"kind": "sql_view_query_failed", "object": r.get("name"),
+                             "error": msg.strip()})
         if _ZERO_COLUMNS.search(msg):
             matched = True
             # ThoughtSpot does not name the table; table_cleanup_findings() does, from the TML.
