@@ -9,7 +9,7 @@ The tool copies content (tables, models, answers, liveboards, Spotter feedback, 
 Two things worth knowing up front:
 
 - **The tool talks to the clusters over the REST API.** It reads from the source and writes to the target directly. It does **not** rely on ThoughtSpot's built-in Git integration to deploy.
-- **`dev` and `main` are two branches of the same GitHub repo — not two folders.** Both branches contain the same `commercial sbu/` folder. The folder is the cargo; the branches are just two stages the cargo passes through (`dev` first, then `main` after review).
+- **`dev` and `main` are two branches of the same GitHub repo — not two folders.** Both branches contain the same `sales team/` folder. The folder is the cargo; the branches are just two stages the cargo passes through (`dev` first, then `main` after review).
 
 ## Identity: `obj_id`
 
@@ -23,12 +23,12 @@ Every object carries an `obj_id` — a stable name that stays the same across cl
 
 **3. Export & Validate.**
 - The tool exports the content from the source and applies the "data-layer remap" (points connection / database / schema at the target's warehouse).
-- It **commits** those files to the **`dev`** branch of the repo, inside the team folder (e.g. `commercial sbu/tables/…`, `/models/…`, `/feedback/…`).
+- It **commits** those files to the **`dev`** branch of the repo, inside the team folder (e.g. `sales team/tables/…`, `/models/…`, `/feedback/…`).
 - It opens a **pull request from `dev` to `main`** — this is the review gate. Nothing on the target has changed yet.
 - It runs a **dry-run validation** against the target (a `VALIDATE_ONLY` import). This catches problems like a column whose name/type doesn't match the target warehouse, before anything is committed for real. Fix those and re-run if needed.
 
 **4. Merge & Import.**
-- The `dev → main` pull request is **merged** (squash) into `main`. `main` is now the official record of what was promoted. (This is why, when you browse the repo, you see everything under `commercial sbu/` on `main` — it's the merged result.)
+- The `dev → main` pull request is **merged** (squash) into `main`. `main` is now the official record of what was promoted. (This is why, when you browse the repo, you see everything under `sales team/` on `main` — it's the merged result.)
 - The tool then pulls those files from `main` and **imports them into the target cluster over REST, in this order**:
   1. **Tables and models** — matched by `obj_id` (update in place) or created.
   2. **Feedback** (reference questions + business terms) — sent as a **separate call, right after the model**, because feedback can only attach to a model that already exists on the target.

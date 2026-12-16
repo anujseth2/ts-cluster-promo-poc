@@ -45,8 +45,8 @@ class TSClient:
         self._org_id   = org_id
         self._session  = requests.Session()
         # trust_env=True (default) already honours HTTPS_PROXY/HTTP_PROXY. On a
-        # corporate Windows box behind an authenticating proxy (e.g. McAfee Web
-        # Gateway), set proxy to the gateway URL; Windows integrated auth is then
+        # corporate Windows box behind an authenticating web
+        # proxy, set proxy to the proxy's URL; Windows integrated auth is then
         # supplied by the OS. See README for the SSPI note.
         if proxy:
             self._session.proxies.update({"http": proxy, "https": proxy})

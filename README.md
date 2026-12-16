@@ -17,7 +17,7 @@ Teams all live in one Org. `config/teams.json` (or `config/teams.local.json`) sa
 what each team's content is, in one of three ways:
 
 ```json
-"Commercial SBU": {"tags": ["team:commercial-sbu"]},
+"Sales Team": {"tags": ["team:sales-team"]},
 "Analytics":    {"ad_group": "TS-Analytics-Authors"},
 "Analytics BI": {"ad_group": "TS-Analytics-Authors", "tags": ["certified"]}
 ```
@@ -34,7 +34,7 @@ You only tag the **leaves** (liveboards + answers). The tool walks the dependenc
 chain down to the models and tables they sit on, so the whole stack ships:
 
 ```
-liveboard / answer   (tagged: team:commercial-sbu)
+liveboard / answer   (tagged: team:sales-team)
       └─ model        (resolved by dependency walk)
             └─ tables (resolved by dependency walk)
                   └─ connection  (reference remapped to the target cluster)
@@ -81,13 +81,13 @@ service-account user/pass), plus `GITHUB_TOKEN` / `GITHUB_REPO`.
 
 ### Networking note (customer networks)
 
-Both clusters are VPN-gated and sit behind the **McAfee Web Gateway** proxy, which
+Both clusters are VPN-gated and sit behind an **authenticating web proxy**, which
 requires Windows-integrated auth. Run this tool from a **Windows box on the customer's
 VPN**. If `Invoke-RestMethod`-style 407 errors appear from Python, set the proxy
 for the session and rely on OS integrated auth:
 
 ```powershell
-$env:HTTPS_PROXY = "http://<mcafee-gateway>:<port>"   # or set TS_PROXY in .env
+$env:HTTPS_PROXY = "http://<proxy-host>:<port>"   # or set TS_PROXY in .env
 ```
 
 For NTLM/Kerberos proxies that need explicit credentials, install

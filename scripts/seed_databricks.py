@@ -201,7 +201,7 @@ def replicate(args):
     dev.close()
     print("\nDone. Next: add these tables to the Databricks connection in the DEV "
           "ThoughtSpot cluster, build the model + liveboard, then tag the leaves "
-          "with team:commercial-sbu.")
+          "with team:sales-team.")
 
 
 def list_cmd(args):
