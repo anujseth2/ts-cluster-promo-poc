@@ -39,7 +39,7 @@
 <circle cx="515" cy="516" r="8" fill="#2e7d32"/>
 <text x="515" y="500" text-anchor="middle" font-size="12" fill="#71717a">merge (squash)</text>
 
-<text x="52" y="552" font-size="12" fill="#71717a">one folder per team: commercial sbu/  (tables, models, feedback, liveboards, answers)</text>
+<text x="52" y="552" font-size="12" fill="#71717a">one folder per team: sales team/  (tables, models, feedback, liveboards, answers)</text>
 
 <!-- connectors -->
 <path d="M165,232 L165,412" stroke="#71717a" stroke-dasharray="4 3" fill="none"/>
