@@ -229,7 +229,7 @@ def test_the_object_is_looked_for_before_the_delete_not_only_after():
 
 # ── a lookup that could not run is not a lookup that found nothing ───────────────────────────
 #
-# GSK 2026-09-30: the asset picker reported "0 already on target, 31 not on target" while all 31
+# Customer run 2026-09-30: the asset picker reported "0 already on target, 31 not on target" while all 31
 # were plainly present on the target cluster. _resolve_names_to_ids swallowed the per-name
 # HTTPError and returned {}, which the caller could not tell apart from a genuine empty result.
 # `identifier` is an exact, case-sensitive match and a missing name returns HTTP 200 with zero
@@ -281,7 +281,7 @@ def test_a_name_that_exists_resolves():
 
 # ── resolving a blocker by name: an exact search is not the last word ────────────────────────
 #
-# GSK 2026-10-01: the panel said "Not visible to this account" about a model the operator owned
+# Customer run 2026-10-01: the panel said "Not visible to this account" about a model the operator owned
 # and could see in the UI. metadata/search `identifier` is an EXACT, case-sensitive match, and
 # the name being searched comes out of ThoughtSpot's own 14544 HTML, which pads its list items.
 # One stray space and the search misses an object sitting in plain view.
@@ -308,16 +308,16 @@ class _FakeFind(TSClient):
 def test_a_name_that_differs_only_by_padding_still_resolves():
     # The stored name is clean; the name in the error carries a trailing space and a double space.
     f = _FakeFind(listing={"LOGICAL_TABLE": [
-        {"id": "g1", "name": "OE test - Respbio Subnational Performance",
+        {"id": "g1", "name": "OE test - Alpha Subnational Performance",
          "type": "LOGICAL_TABLE", "author": "anuj.seth"}]})
-    got = f.find_objects_by_name(["OE test -  Respbio Subnational Performance "])
+    got = f.find_objects_by_name(["OE test -  Alpha Subnational Performance "])
     assert list(got.values())[0]["id"] == "g1"
 
 
 def test_a_typographic_dash_does_not_defeat_the_match():
     f = _FakeFind(listing={"LOGICAL_TABLE": [
-        {"id": "g2", "name": "OE test - Respbio", "type": "LOGICAL_TABLE", "author": "a"}]})
-    assert list(f.find_objects_by_name(["OE test – Respbio"]).values())[0]["id"] == "g2"
+        {"id": "g2", "name": "OE test - Alpha", "type": "LOGICAL_TABLE", "author": "a"}]})
+    assert list(f.find_objects_by_name(["OE test – Alpha"]).values())[0]["id"] == "g2"
 
 
 def test_the_exact_search_is_still_tried_first_and_avoids_the_listing():
@@ -397,3 +397,21 @@ def test_obj_id_search_refusal_raises_instead_of_reporting_no_obj_id():
         assert "no conclusion" in str(e).lower()
     else:
         raise AssertionError("a refused obj_id lookup looked like 'this object has no obj_id'")
+
+
+def test_a_model_with_answers_on_it_is_not_called_a_permission_problem():
+    # ps-internal 2026-12-09, and the customer the same day on a model the operator owned.
+    class _C(TSClient):
+        def __init__(self): self.checks = 0
+        def _delete_once(self, metadata_type, identifier):
+            return _BodyResp(500, {"error": {"message": {"debug": {"debug":
+                             "Failed to delete LOGICAL_TABLE entries. All other metadata "
+                             "successfully deleted."}}}})
+        def object_exists(self, *a):
+            self.checks += 1
+            return True
+    ok, status, detail = _C().delete_metadata_verified("LOGICAL_TABLE", "m1")
+    assert ok is False and status == 500
+    # Both causes, because the same 500 comes back for either (ps-internal 2026-12-10).
+    assert "answers or liveboards are still built on it" in detail
+    assert "not allowed to delete models" in detail and "not a permissions problem" not in detail

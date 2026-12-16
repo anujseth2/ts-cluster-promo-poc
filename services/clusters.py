@@ -1,6 +1,6 @@
 """Which clusters the tool knows, and which way content may move between them.
 
-GSK has three clusters and promotes in more than one direction: dev to prod normally, dev to test to
+A customer may have three clusters and promote in more than one direction: dev to prod normally, dev to test to
 try a release, test to dev, and prod to dev to recover a change made in prod. Test and prod must
 never touch each other. So the clusters are named once in .env and the operator picks a direction:
 
@@ -59,7 +59,10 @@ def direction_label(direction) -> str:
 
 # Settings that name connections, databases or schemas on a particular pair of clusters.
 MAPPING_KEYS = ("connection_map", "location_map", "db_map", "schema_map",
-                "source_connection", "target_connection")
+                "source_connection", "target_connection",
+                # A SQL View's own query for the target, by view name: it names the target's
+                # catalogs, so it belongs to a direction like the other mappings.
+                "sql_view_overrides")
 
 
 def for_direction(team_cfg, direction, legacy) -> dict:

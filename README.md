@@ -1,7 +1,7 @@
 # Cross-Cluster Promotion POC (ThoughtSpot, two clusters, GitOps)
 
 Promote tagged team content from a **source cluster** to a **target cluster** (e.g.
-`gsk-dev` → `gsk-test`), with **Git as the source of truth** and **obj_id** as the
+`dev` → `test`), with **Git as the source of truth** and **obj_id** as the
 cross-cluster identity key. This is the two-cluster sibling of:
 
 - `ts-git-migration-poc` — dev → prod across **Orgs on one cluster**
@@ -18,8 +18,8 @@ what each team's content is, in one of three ways:
 
 ```json
 "Commercial SBU": {"tags": ["team:commercial-sbu"]},
-"Respiratory":    {"ad_group": "GSK-TS-Respiratory-Authors"},
-"Respiratory BI": {"ad_group": "GSK-TS-Respiratory-Authors", "tags": ["certified"]}
+"Analytics":    {"ad_group": "TS-Analytics-Authors"},
+"Analytics BI": {"ad_group": "TS-Analytics-Authors", "tags": ["certified"]}
 ```
 
 - **tags**: content carrying one of the team's tags. Shared objects carry more than one.
@@ -48,7 +48,7 @@ rewrites are on the data layer:
 1. **strip `fqn`** on model table refs → forces obj_id resolution on import.
 2. **connection remap** `source_connection` → `target_connection`.
 3. **db / schema remap** via `db_map` / `schema_map` (the target warehouse's names).
-4. **`${...}` variable tokens are left untouched** — if GSK's admin later
+4. **`${...}` variable tokens are left untouched** — if the customer's admin later
    parameterises connections/tables with ThoughtSpot Variables, this tool needs no
    change; it just stops needing the remap for those objects.
 
@@ -79,10 +79,10 @@ to **drop the missing columns + their dependent vizs** before import.
 `.env` (see `.env.example`): source + target **host + creds** (token or
 service-account user/pass), plus `GITHUB_TOKEN` / `GITHUB_REPO`.
 
-### Networking note (GSK)
+### Networking note (customer networks)
 
 Both clusters are VPN-gated and sit behind the **McAfee Web Gateway** proxy, which
-requires Windows-integrated auth. Run this tool from a **Windows box on the GSK
+requires Windows-integrated auth. Run this tool from a **Windows box on the customer's
 VPN**. If `Invoke-RestMethod`-style 407 errors appear from Python, set the proxy
 for the session and rely on OS integrated auth:
 

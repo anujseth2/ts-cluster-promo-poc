@@ -13,12 +13,31 @@ untouched, so a future move to parameterised TML is a no-op here.
 """
 
 import json
+import re
 import yaml
 from typing import Dict, List, Tuple, Optional
 
+from services.sql_view import rewrite_locations
 
-# Top-level TML type keys
-TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "table")
+
+# Top-level TML type keys. A ThoughtSpot View ("view") is a saved search over a model or
+# tables; it promotes like a model: it sits on other objects, and models can sit on it.
+# A SQL View ("sql_view") is a table defined by a query; it promotes like a table.
+TML_TYPE_KEYS = ("liveboard", "answer", "model", "worksheet", "view", "table", "sql_view")
+
+# Transform warning prefix for a SQL View whose query names a table without its catalog: the
+# rewrite can't point it anywhere, so it reads from the target connection's default catalog.
+SQL_UNQUALIFIED = "SQL View names a table without its catalog"
+
+
+# Transform warning for an object whose TML kind this tool does not handle. Such an object is
+# left out of the files that are validated and imported, so it must never read as validated.
+UNPROMOTABLE = "Unknown TML type — this tool can't promote it, so it is not validated or imported"
+
+
+def unpromotable_objects(warnings: List[dict]) -> List[str]:
+    """Names of the objects transform_items could not handle (see UNPROMOTABLE)."""
+    return sorted({w.get("object", "") for w in warnings or [] if w.get("issue") == UNPROMOTABLE})
 
 
 def _tml_type(doc: dict) -> Optional[str]:
@@ -54,16 +73,90 @@ def extract_model_refs(doc: dict) -> List[str]:
     return list(set(refs))
 
 
+def _ref(t: dict) -> Optional[dict]:
+    name = t.get("name") or t.get("alias")
+    if not name:
+        return None
+    return {"name": name, "obj_id": t.get("obj_id") or None, "fqn": t.get("fqn") or None}
+
+
+def ref_key(r: dict) -> tuple:
+    """What identifies a reference exactly: its obj_id, else its GUID, else only its name."""
+    return (("obj_id", r["obj_id"]) if r.get("obj_id")
+            else ("fqn", r["fqn"]) if r.get("fqn") else ("name", r["name"]))
+
+
+def _dedupe_refs(refs) -> List[dict]:
+    out = {}
+    for r in refs:
+        if r:
+            out.setdefault(ref_key(r), r)
+    return list(out.values())
+
+
+def extract_model_ref_ids(doc: dict) -> List[dict]:
+    """Like extract_model_refs, but each reference as {name, obj_id, fqn}.
+
+    A name is not an identity: two objects can share one (a table and a SQL View did on a test
+    cluster, and the name lookup took the table). The exported TML also carries the exact obj_id
+    (include_obj_id_ref) or GUID (fqn) of what it references, so resolve by those when present."""
+    tbls = [t for viz in doc.get("liveboard", {}).get("visualizations", [])
+            for t in viz.get("answer", {}).get("tables", [])]
+    tbls += doc.get("answer", {}).get("tables", [])
+    return _dedupe_refs(_ref(t) for t in tbls)
+
+
+def extract_table_ref_ids(doc: dict) -> List[dict]:
+    """Like extract_table_refs, but each reference as {name, obj_id, fqn} (see above)."""
+    typ = _tml_type(doc)
+    if typ not in ("model", "worksheet", "view"):
+        return []
+    node = doc[typ]
+    return _dedupe_refs(_ref(t) for key in ("tables", "model_tables") for t in node.get(key, []))
+
+
+def export_failure(item) -> Optional[str]:
+    """ThoughtSpot's reason an object in a TML export came back without its TML, else None.
+
+    The export answers 200 for the batch and marks each object it refused with
+    info.status.status_code ERROR and no edoc, e.g. FORBIDDEN "Cannot download TML due to lack
+    of access to objects". Read as TML, such an object is an empty document: no obj_id, nothing
+    it sits on, so it looked like an object missing its obj_id that Apply could never fix."""
+    info = (item or {}).get("info") or {}
+    status = info.get("status") or {}
+    code = str(status.get("status_code") or "OK").upper()
+    if code == "OK" and (item or {}).get("edoc"):
+        return None
+    msg = str(status.get("error_message") or "").strip()
+    m = re.search(r"Error Message:\s*(.+)", msg)
+    reason = (m.group(1) if m else msg.splitlines()[0] if msg else "no TML came back").strip()
+    kind = re.search(r"Error Code:\s*([A-Z_]+)", msg)
+    return f"{kind.group(1)}: {reason}" if kind and kind.group(1) not in reason else reason
+
+
+def export_failures(items) -> List[dict]:
+    """[{name, id, error}] for every object in a TML export that came back without its TML."""
+    out = []
+    for it in items or []:
+        why = export_failure(it)
+        if why:
+            info = it.get("info") or {}
+            out.append({"name": info.get("name") or info.get("id") or "?",
+                        "id": info.get("id"), "error": why})
+    return out
+
+
 def extract_table_refs(doc: dict) -> List[str]:
     """
-    Return the names of physical/logical tables referenced by a model or worksheet.
-    Used to walk the dependency chain down to the tables a model sits on.
+    Return the names of the objects a model, worksheet or view sits on.
+    Used to walk the dependency chain down to the tables. For a view these are usually models,
+    and a model's may include a view, so the caller resolves each name to its kind.
     """
     refs = []
     typ = _tml_type(doc)
-    if typ in ("model", "worksheet"):
+    if typ in ("model", "worksheet", "view"):
         node = doc[typ]
-        # Worksheets use `tables`; Models (10.12+) use `model_tables`.
+        # Worksheets and views use `tables`; Models (10.12+) use `model_tables`.
         for key in ("tables", "model_tables"):
             for t in node.get(key, []):
                 name = t.get("name") or t.get("alias")
@@ -128,6 +221,7 @@ def transform_doc(
     column_case_map: Optional[dict] = None,
     connection_map: Optional[dict] = None,
     location_map: Optional[dict] = None,
+    sql_overrides: Optional[dict] = None,
 ) -> Tuple[dict, List[str]]:
     """
     Apply the data-layer transforms to a single TML document dict.
@@ -143,6 +237,12 @@ def transform_doc(
     against a target warehouse column cid. When the two match case-insensitively we recase ONLY
     the physical db_column_name to the target's casing; the logical `name` is left untouched so
     joins, formulas, and visualizations that reference it by name are unaffected.
+
+    A SQL View gets the same three things on its own terms: its connection is remapped, the
+    `catalog.schema` of each table its query reads is rewritten by the same location mapping
+    (or the whole query replaced by `sql_overrides[view name lower]`, the team's own SQL for the
+    target), and each declared `sql_output_column` is recased through column_case_map under the
+    view's name, the `name` models bind to left as it is.
     """
     warnings = []
     db_map    = db_map or {}
@@ -159,7 +259,7 @@ def transform_doc(
 
     typ = _tml_type(doc)
     if not typ:
-        return doc, ["Unknown TML type — skipped"]
+        return doc, [UNPROMOTABLE]
 
     obj = doc[typ]
 
@@ -188,6 +288,27 @@ def transform_doc(
                     if tgt and tgt != dbn:
                         col["db_column_name"] = tgt
 
+    elif typ == "sql_view":
+        obj.pop("fqn", None)
+        _remap_connection(obj, source_connection, target_connection, connection_map)
+        key = (obj.get("name", "") or "").strip().lower()
+        override = (sql_overrides or {}).get(key)
+        if override and override.strip():
+            obj["sql_query"] = override
+        elif isinstance(obj.get("sql_query"), str):
+            obj["sql_query"], _changes, unqualified = rewrite_locations(
+                obj["sql_query"], location_map, db_map, schema_map)
+            for ref in unqualified:
+                warnings.append(f"{SQL_UNQUALIFIED}: {ref}")
+        cc = column_case_map.get(key)
+        if cc:
+            for col in obj.get("sql_view_columns", []) or []:
+                out = col.get("sql_output_column")
+                if out:
+                    tgt = cc.get(out.strip().lower())
+                    if tgt and tgt != out:
+                        col["sql_output_column"] = tgt
+
     elif typ in ("model", "worksheet"):
         # Model references tables by name + fqn; strip fqn so import resolves by obj_id.
         # Worksheets use `tables`; Models (10.12+) use `model_tables`.
@@ -196,6 +317,13 @@ def transform_doc(
                 t.pop("fqn", None)
                 _remap_connection(t, source_connection, target_connection, connection_map)
                 _remap_location(t, db_map, schema_map, location_map)
+
+    elif typ == "view":
+        # A view references what it sits on (a model, or tables) by name + fqn, like an answer.
+        # The fqn is a source GUID, so strip it and let the import resolve by obj_id.
+        for t in obj.get("tables", []) or []:
+            if isinstance(t, dict):
+                t.pop("fqn", None)
 
     elif typ == "answer":
         # An answer references its MODEL via tables[] carrying a source-cluster fqn. That fqn
@@ -234,6 +362,7 @@ def transform_items(
     column_case_map: Optional[dict] = None,
     connection_map: Optional[dict] = None,
     location_map: Optional[dict] = None,
+    sql_overrides: Optional[dict] = None,
 ) -> Tuple[List[dict], List[dict]]:
     """
     Transform a list of raw API items (each with 'edoc' string + 'info' dict).
@@ -250,7 +379,7 @@ def transform_items(
 
         doc, warns = transform_doc(doc, source_connection, target_connection,
                                    db_map, schema_map, table_remap, column_case_map,
-                                   connection_map, location_map)
+                                   connection_map, location_map, sql_overrides)
         for w in warns:
             all_warnings.append({"object": name, "issue": w})
 
@@ -292,9 +421,14 @@ def items_to_files(items: List[dict]) -> Dict[str, str]:
     TYPE_FOLDER = {
         "model":     "models",
         "worksheet": "models",
+        # Views sit in models/ so every step that validates or imports models takes them too.
+        "view":      "models",
         "liveboard": "liveboards",
         "answer":    "answers",
         "table":     "tables",
+        # A SQL View reads the warehouse directly, like a table, and models sit on it, so it goes
+        # with the tables: validated and imported before the models.
+        "sql_view":  "tables",
     }
     files = {}
     for item in items:
@@ -315,7 +449,51 @@ def items_to_files(items: List[dict]) -> Dict[str, str]:
         safe_name = obj_name.replace(" ", "_").replace("/", "-")
         path      = f"{folder}/{safe_name}.{typ}.tml"
         files[path] = json.dumps(doc, indent=2)
-    return files
+    return _ordered_files(files)
+
+
+def _doc_of(content: str) -> dict:
+    try:
+        return json.loads(content) if content.strip().startswith("{") else yaml.safe_load(content)
+    except Exception:
+        return {}
+
+
+def _order_by_dependency(entries: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """Order (path, content) pairs of models and views so each comes after the ones it sits on.
+
+    A view sits on a model, and a model can sit on a view, so neither "models first" nor
+    "views first" is right. Edges come from the names and obj_ids each one references; anything
+    not in the set is ignored, and a cycle (not expected) keeps the original order."""
+    ident, refs = {}, {}
+    for i, (_, content) in enumerate(entries):
+        d = _doc_of(content)
+        typ = _tml_type(d)
+        node = (d.get(typ) or {}) if typ else {}
+        ident[i] = {x for x in (node.get("name"), d.get("obj_id")) if x}
+        r = set()
+        for key in ("tables", "model_tables"):
+            for t in node.get(key, []) or []:
+                if isinstance(t, dict):
+                    r |= {x for x in (t.get("name"), t.get("obj_id")) if x}
+        refs[i] = r
+    deps = {i: {j for j in ident if j != i and ident[j] & refs[i]} for i in ident}
+    out, done = [], set()
+    while len(done) < len(entries):
+        ready = [i for i in range(len(entries)) if i not in done and deps[i] <= done]
+        if not ready:
+            ready = [i for i in range(len(entries)) if i not in done]
+        for i in ready:
+            out.append(entries[i]); done.add(i)
+    return out
+
+
+def _ordered_files(files: Dict[str, str]) -> Dict[str, str]:
+    """Tables first, then models and views in dependency order, then everything else."""
+    tables = [(p, c) for p, c in files.items() if p.startswith("tables/")]
+    models = [(p, c) for p, c in files.items() if p.startswith("models/")]
+    rest   = [(p, c) for p, c in files.items() if not p.startswith(("tables/", "models/"))]
+    return dict(tables + _order_by_dependency(models) + rest)
 
 
 def files_to_tml_strings(files: Dict[str, str]) -> List[str]:
@@ -325,7 +503,7 @@ def files_to_tml_strings(files: Dict[str, str]) -> List[str]:
     Feedback imports after its model (it references the model's columns by name).
     """
     tables, models, feedback, others = [], [], [], []
-    for path, content in files.items():
+    for path, content in _ordered_files(files).items():
         if path.startswith("tables/"):
             tables.append(content)
         elif path.startswith("models/"):

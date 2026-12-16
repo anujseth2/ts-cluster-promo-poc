@@ -38,6 +38,8 @@ import json
 import re
 from typing import Dict, List, Tuple
 
+from services.sql_view import names_output, physical_table, remove_output
+
 from services.table_matcher import column_signature, compare_columns
 
 _MISSING_WH = re.compile(r"External column with name:\s*(\S+?)\s+does not exist in connection\s+(.+?)\.", re.I)
@@ -50,15 +52,15 @@ _LI = re.compile(r"<li>(.*?)</li>", re.I | re.S)
 _VIZ_ERR = re.compile(r"Visualization\s*<b>\s*(.*?)\s*</b>\s*has following errors", re.I | re.S)
 _FORMULA = re.compile(r"Formula:\s*([^,<]+)", re.I)
 # "Unable to create model column(s). These column_id/formula_id values are incorrect:<br/>
-#  fact_subnational_patient_bridge_respbio_br::PATIENT_AGE"
+#  fact_subnational_patient_bridge_alpha_br::PATIENT_AGE"
 # A model column whose underlying table column never got created. Always a CONSEQUENCE of the
-# table's own failure (GSK 2026-09-11: PATIENT_AGE failed its type check, so the model referencing
+# table's own failure (customer run 2026-09-11: PATIENT_AGE failed its type check, so the model referencing
 # it failed too). The header carries no object name, so this used to land in "other" as an
 # unactionable "unknown" — while the body names the culprit precisely, as table::column.
 _MODEL_COL_BAD = re.compile(r"Unable to create model column\(s\).*?column_id/formula_id values are "
                             r"incorrect\s*:?(.*)$", re.I | re.S)
 # "Formula addition failed. Formula: test_promotion_tool, Error: Search did not find
-#  "fact_subnational_patient_features_respbio_br::SUA_PATIENTS" in your data or metadata."
+#  "fact_subnational_patient_features_alpha_br::SUA_PATIENTS" in your data or metadata."
 # A formula whose expression references a column that is no longer in the promotion (usually one
 # the operator dropped). Names both halves, so say which formula and which column rather than
 # dumping it in "other". Distinct from dangling_ref, which is formula-references-formula.
@@ -68,7 +70,7 @@ _FORMULA_BAD_REF = re.compile(
 _SCOPED_REF = re.compile(r"([A-Za-z0-9_\-. ]+?)\s*::\s*([A-Za-z0-9_\-. ]+)")
 # "One or more tables have been added to the model without selecting any of their columns. … select
 #  at least one column or formula from each of the following tables or remove them from the canvas:
-#  <br/><li>dim_territory_bridge_lupus</li>"
+#  <br/><li>dim_territory_bridge_beta</li>"
 # A model table left on the canvas with none of its columns surfaced — usually the tail end of a
 # drop cascade. ThoughtSpot refuses the model, because such a table can produce unintended cross
 # joins between facts.
@@ -86,6 +88,10 @@ _TYPE_CHANGING = re.compile(
 _TABLES_MISSING = re.compile(r"Tables do not exist\.?(.*)$", re.I | re.S)
 # "Attempting to create a table with 0 columns. Not allowed."
 _ZERO_COLUMNS = re.compile(r"Attempting to create a table with 0 columns", re.I)
+# A SQL View: declared columns its query doesn't return (by name, case included), and the query
+# itself failing on the warehouse.
+_SQLV_NOT_RETURNED = re.compile(r"Column name \[([^\]]*)\] is not present in SQL query", re.I)
+_SQLV_QUERY_FAILED = re.compile(r"SQL query execution failed", re.I)
 # "Data type bigint is not valid for column having name HCP_ID and db_column_name HCP_ID."
 # The TML carries a RAW WAREHOUSE type where a TS token belongs. This is the failure mode a realign
 # causes if it ever writes 'bigint' instead of 'INT64', so it is worth naming loudly rather than
@@ -98,7 +104,7 @@ _AUTHZ_OBJECTS = re.compile(
     r"AUTHORIZATION_FAILURE.*?No permission to update objects\s*:\s*(\{.*?\})", re.I | re.S)
 # "Model/Worksheet columns have invalid properties.<br/><ul><li><b>tbl::DAY_DATE_FIELD</b>
 #  <ul><li>calendar</li></ul></li></ul>SOLUTION: ..."
-# The verbatim GSK message ends "SOLUTION: Use one of the valid properties", so the platform is
+# The verbatim customer message ends "SOLUTION: Use one of the valid properties", so the platform is
 # rejecting the property NAME on a model column, not reporting a missing object. Seen with
 # `calendar` on DAY_DATE_FIELD: the source emits it, the target's TML schema has no slot for it.
 # The body names the column AND the property; matching only the stable leading sentence keeps this
@@ -112,7 +118,7 @@ def _clean(msg: str) -> str:
 
     List markup matters: the "tables without selected columns" error carries the table names inside
     <li>…</li>, and without this they render to the operator as the literal text
-    "<li>dim_territory_bridge_lupus</li>" (seen on screen, GSK 2026-09-11)."""
+    "<li>dim_territory_bridge_beta</li>" (seen on screen, customer run 2026-09-11)."""
     s = str(msg or "")
     for br in ("<br/>", "<br />", "<br>", "</br>", "</li>", "</ul>", "</ol>"):
         s = s.replace(br, "\n")
@@ -175,6 +181,8 @@ def classify_import_errors(results):
       type_mismatch                -> column, column_fqn, source_type, connection
       viz_error                    -> vizzes[], formulas[], error   (liveboard/answer viz fails to load)
       model_column_unresolved      -> column, model, error   (symptom of the table's own failure)
+      sql_view_columns_not_returned -> columns[], error   (declared, but the view's query doesn't return them)
+      sql_view_query_failed        -> error   (the view's query failed on the warehouse)
       other                        -> error
     """
     findings = []
@@ -225,7 +233,7 @@ def classify_import_errors(results):
             # Format B: "Deleted columns have dependents.<br/>- <b>COLUMN</b><ul><li>DEP</li>…</ul>"
             # — names the deleted COLUMN and its dependent object(s). Far more actionable. One
             # message can carry several columns, each its own "- <b>COL</b>…<ul>…</ul>" block after
-            # the one header; reading only the first hid the rest (GSK 2026-11-06: Diagnosis was
+            # the one header; reading only the first hid the rest (customer run 2026-11-06: Diagnosis was
             # shown and DIAGNOSIS_CATEGORY, with the two joins blocking it, was not).
             _hdr = re.search(r"Deleted columns have dependents\.\s*<br/?>", msg)
             for m in re.finditer(
@@ -319,6 +327,16 @@ def classify_import_errors(results):
             _tbls = [b.strip() for b in _BOLD.findall(_tm.group(1)) if b.strip()]
             findings.append({"kind": "table_missing_on_target", "object": r.get("name"),
                              "tables": _tbls, "error": msg.strip()})
+        _snr = _SQLV_NOT_RETURNED.search(msg)
+        if _snr:
+            matched = True
+            findings.append({"kind": "sql_view_columns_not_returned", "object": r.get("name"),
+                             "columns": [c.strip() for c in _snr.group(1).split(",") if c.strip()],
+                             "error": msg.strip()})
+        elif _SQLV_QUERY_FAILED.search(msg):
+            matched = True
+            findings.append({"kind": "sql_view_query_failed", "object": r.get("name"),
+                             "error": msg.strip()})
         if _ZERO_COLUMNS.search(msg):
             matched = True
             # ThoughtSpot does not name the table; table_cleanup_findings() does, from the TML.
@@ -421,7 +439,7 @@ def distinct_causes(findings):
                 if f.get("kind") == "drop_blocked_by_dependents" and f.get("columns")}
     # The column-level form usually arrives named "unknown", so its table can't be matched to the
     # table-level notice. When ThoughtSpot has named any blocked column, the table-level notices
-    # are echoes of those columns, not problems of their own (GSK 2026-11-06: four of them counted
+    # are echoes of those columns, not problems of their own (customer run 2026-11-06: four of them counted
     # as four extra issues on top of the three columns actually blocked).
     any_detailed = bool(detailed)
     seen = {}
@@ -481,8 +499,8 @@ def joined_tables(node) -> set:
     """Lowercased names of the tables in a model that at least one join touches, from either end.
 
     A join can be declared on either table, and it names its other end by that entry's alias when
-    it has one. ThoughtSpot exports both shapes (verified on ps-internal 2026-12-07): GSK's Source
-    Of Business declares its joins on the aliases, and a model whose fact declares them names the
+    it has one. ThoughtSpot exports both shapes (verified on ps-internal 2026-12-07): the customer's Bookings
+    Model declares its joins on the aliases, and a model whose fact declares them names the
     aliases in `with` ("jk_franchise (east)"), so a table is looked up by alias as well as name.
     A table counts as joined when ANY of its entries is, since pruning works on the whole table
     and would take a still-joined alias with it."""
@@ -519,7 +537,7 @@ def fact_entries(node) -> set:
     """Lowercased ids (alias, else name) of a model's fact tables: on the many side of a join and
     on the one side of none. Read from join cardinality, which ThoughtSpot writes on every join it
     exports from whichever end declares it (verified on ps-internal 2026-12-07: a fact declaring
-    MANY_TO_ONE to its dims, and GSK's Source Of Business, where each dim declares ONE_TO_MANY to
+    MANY_TO_ONE to its dims, and the customer's Bookings Model, where each dim declares ONE_TO_MANY to
     the fact). Empty when no join gives a direction (ONE_TO_ONE, MANY_TO_MANY, or none written)."""
     many, one = set(), set()
     for mt in node.get("model_tables") or []:
@@ -572,13 +590,108 @@ def _reachable(node, facts) -> set:
             if b in adj:
                 adj[a].add(b)
                 adj[b].add(a)
-    seen, stack = set(), list(facts)
+    parts, seen = [], set()
+    for start in sorted(present):
+        if start in seen:
+            continue
+        part, stack = set(), [start]
+        while stack:
+            t = stack.pop()
+            if t not in part:
+                part.add(t)
+                stack.extend(adj[t] - part)
+        seen |= part
+        parts.append(part)
+    return main_part(parts, facts) or set()
+
+
+def main_part(parts, facts):
+    """The ONE part of a split model that stays: the one holding the most facts, then the one with
+    the most tables. Two parts can never both stay, since ThoughtSpot refuses a model of two
+    separately joined groups. Keeping every part that held a "fact" kept a customer's location dim
+    (2026-12-10): it declares its only join MANY_TO_ONE from its own end, so by
+    cardinality it is a fact too, and a drop of its own key pruned nothing. A real fact left on
+    its own still wins over a part with no fact (the 2026-12-07 rule). None when no part holds a
+    fact; a tie on both counts keeps the tied parts, as before."""
+    fl = {f.lower() for f in facts or ()}
+    scored = [(len({n.lower() for n in p} & fl), len(p), p) for p in parts]
+    scored = [x for x in scored if x[0]]
+    if not scored:
+        return None
+    best = max((x[0], x[1]) for x in scored)
+    return set().union(*[x[2] for x in scored if (x[0], x[1]) == best])
+
+
+def _entries(node) -> list:
+    """[(entry id, table name)] for a model's entries, lowercased; the id is the alias when the
+    entry has one, which is what its columns, formulas and the other entries' joins call it."""
+    return [((mt.get("alias") or mt.get("name") or "").strip().lower(),
+             (mt.get("name") or "").strip().lower())
+            for mt in node.get("model_tables") or []]
+
+
+def _reachable_entries(node, fact_ids) -> set:
+    """_reachable per model-table ENTRY instead of per table, so two aliases of one table are told
+    apart. A join's `with` names an entry by its alias; one that names a table with no entry of that
+    id links to every entry of the table, which can only keep an entry reached, never cut one off.
+    With no fact among the entries, every entry some join touches counts as reached."""
+    ents = _entries(node)
+    ids = {e for e, _ in ents}
+    by_table = {}
+    for e, t in ents:
+        by_table.setdefault(t, set()).add(e)
+    adj = {e: set() for e in ids}
+    for mt in node.get("model_tables") or []:
+        a = (mt.get("alias") or mt.get("name") or "").strip().lower()
+        for j in mt.get("joins") or []:
+            w = (j.get("with") or "").strip().lower()
+            for b in ({w} if w in ids else by_table.get(w, set())):
+                adj[a].add(b)
+                adj[b].add(a)
+    starts = {f for f in fact_ids or () if f in ids}
+    if not starts:
+        return {e for e in ids if adj[e]}
+    seen, stack = set(), list(starts)
     while stack:
-        t = stack.pop()
-        if t not in seen:
-            seen.add(t)
-            stack.extend(adj[t] - seen)
+        e = stack.pop()
+        if e not in seen:
+            seen.add(e)
+            stack.extend(adj[e] - seen)
     return seen
+
+
+def cut_off_aliases(node, fact_ids) -> dict:
+    """{alias id: table name} for the aliases left with no join to the model's fact while another
+    entry of the same table is still reached. The table-level checks pass over these, since the
+    table as a whole is still joined, and pruning the TABLE would take the reached alias with it.
+    Customer run 2026-12-09: leaving out dim_launch_date_alignment_bkg.week_id removed the join of its
+    `(weekly)` alias only; `(Monthly)` stayed joined, so nothing was pruned, the `(weekly)` alias sat
+    in Bookings Model with no join and ThoughtSpot refused the model ("Schema validation
+    failed")."""
+    ents = _entries(node)
+    if len(ents) <= 1:
+        return {}
+    reached = _reachable_entries(node, fact_ids)
+    reached_tables = {t for e, t in ents if e in reached}
+    aliased = {(mt.get("alias") or "").strip().lower()
+               for mt in node.get("model_tables") or [] if mt.get("alias")}
+    return {e: t for e, t in ents
+            if e in aliased and e not in reached and t in reached_tables}
+
+
+def _source_fact_entries(source_items) -> dict:
+    """{lowercased model name: lowercased fact ENTRY ids} from the source's models."""
+    out = {}
+    for it in source_items or []:
+        try:
+            doc = _parse_edoc(it)
+        except Exception:
+            continue
+        for key in ("model", "worksheet"):
+            node = doc.get(key)
+            if node:
+                out[(node.get("name") or "").lower()] = fact_entries(node)
+    return out
 
 
 def cut_off_by_drops(source_items, items) -> set:
@@ -587,6 +700,7 @@ def cut_off_by_drops(source_items, items) -> set:
     cut off. A table that was never joined in the source, or a model with no source version, is
     not counted, and neither is the fact."""
     facts = _source_facts(source_items)
+    fents = _source_fact_entries(source_items)
 
     def _reached(its):
         out = {}
@@ -601,13 +715,20 @@ def cut_off_by_drops(source_items, items) -> set:
                     name = (node.get("name") or "").lower()
                     out[name] = (
                         _reachable(node, facts.get(name)),
-                        {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []})
+                        {(mt.get("name") or "").lower() for mt in node.get("model_tables") or []},
+                        _reachable_entries(node, fents.get(name)),
+                        {(mt.get("alias") or "").strip().lower(): (mt.get("name") or "").lower()
+                         for mt in node.get("model_tables") or [] if mt.get("alias")})
         return out
     before, after = _reached(source_items), _reached(items)
     cut = set()
-    for model, (now, present) in after.items():
+    for model, (now, present, now_e, aliases) in after.items():
         if model in before:
             cut |= {t for t in before[model][0] if t in present and t not in now}
+            # An alias cut off while its table stays joined through another alias (see
+            # cut_off_aliases): named by the alias, which prunes that entry and nothing else.
+            cut |= {a for a in before[model][2] if a in aliases and a not in now_e
+                    and aliases[a] in now}
     return cut
 
 
@@ -651,14 +772,15 @@ def table_cleanup_findings(items, source_items=None):
     the fact. Without them a table counts as disconnected when no join touches it, which flags the
     fact too once every one of its joins used a dropped key."""
     facts_by_model = _source_facts(source_items) if source_items else {}
+    fact_entries_by_model = _source_fact_entries(source_items) if source_items else {}
     empty, disconnected = {}, {}
     for item in items:
         try:
             doc = _parse_edoc(item)
         except Exception:
             continue
-        t = doc.get("table")
-        if t and t.get("name") and t.get("columns") is not None and len(t["columns"]) == 0:
+        t, _ck, _ = physical_table(doc)
+        if t and t.get("name") and t.get(_ck) is not None and len(t[_ck]) == 0:
             nm = t["name"]
             empty[nm.lower()] = {"kind": "drop_table", "object": nm, "table": nm, "reason": "empty",
                                  "error": (f"Table '{nm}' has no columns left after drops — it "
@@ -684,6 +806,19 @@ def table_cleanup_findings(items, source_items=None):
                         "error": (f"Table '{nm}' {why}, so it's unreachable in the model. Drop "
                                   f"the table, or restore the join-key column in the target "
                                   f"warehouse to keep it.")}
+            fents = fact_entries_by_model.get((node.get("name") or "").lower(), set())
+            for alias, tbl in cut_off_aliases(node, fents).items():
+                if alias in disconnected or tbl in disconnected or tbl in empty:
+                    continue
+                mt = next(m for m in mts if (m.get("alias") or "").strip().lower() == alias)
+                shown, tname = mt.get("alias"), mt.get("name") or tbl
+                disconnected[alias] = {
+                    "kind": "drop_table", "object": shown, "table": shown, "alias_of": tname,
+                    "reason": "disconnected",
+                    "error": (f"Alias '{shown}' of table '{tname}' lost the join that connected "
+                              f"it (its join key was dropped), so it's unreachable in the model. "
+                              f"'{tname}' stays through its other alias(es). Drop this alias, or "
+                              f"keep the join-key column.")}
     out = list(empty.values())
     out += [f for k, f in disconnected.items() if k not in empty]
     return out
@@ -704,7 +839,7 @@ def prune_tables_whole(items, table_names):
     pruned, summary = drop_tables(items, table_names)
     out = []
     for it in pruned:
-        t = (_parse_edoc(it) or {}).get("table")
+        t = physical_table(_parse_edoc(it) or {})[0]
         if t and (t.get("name") or "").strip().lower() in names:
             continue
         out.append(it)
@@ -836,7 +971,7 @@ def set_aside_warehouse_missing(items, cdw_map, connection=""):
     """For the validation probe: take every column the target warehouse verifiably lacks out of a
     COPY before the first validation, with whatever that empties or cuts off. ThoughtSpot reports
     one missing column per table per validation, so a table missing four columns otherwise costs
-    four rounds (GSK RespBio 2026-11-06: five passes where the same set, dropped first, took one).
+    four rounds (customer run 2026-11-06: five passes where the same set, dropped first, took one).
     Verified columns only: a guess from modeled columns could set aside one that is really there.
     Returns (new_items, findings), findings in the same shape validation produces."""
     found = [f for f in warehouse_missing_findings(items, cdw_map or {}, connection=connection)
@@ -848,6 +983,74 @@ def set_aside_warehouse_missing(items, cdw_map, connection=""):
     if cut:
         out, _ = prune_tables_whole(out, cut)
     return out, found
+
+
+# ── a SQL View's failed query: which view, and why ────────────────────────────────────────────
+# ThoughtSpot's message is "SQL query execution failed: <the view's SQL>. Error: Error Code: ...
+# Error Message: ..." where the last part is the warehouse driver's whole response, Java stack
+# trace included. The validate header usually carries no name, so the SQL is what tells the views
+# apart, and the database's own sentence is the part a person needs.
+_SQLV_FAILED_SQL = re.compile(r"SQL query execution failed:\s*(.*?)\.\s*Error:\s*Error Code:",
+                              re.I | re.S)
+_BR = re.compile(r"<br\s*/?>", re.I)
+_JAVA_CLASS = re.compile(r"(?:[a-z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error):\s*")
+_STACK_FRAME = re.compile(r"\s*\n\s*at [\w$.<>]+\(|\s*\tat [\w$.<>]+\(")
+_DBX_HINTS = (re.compile(r"Search path: \[.*?\]\.\s*", re.S),
+              re.compile(r"If you did not qualify the name.*?catalog\.\s*", re.S),
+              re.compile(r"To tolerate the error on drop use DROP VIEW IF EXISTS or DROP TABLE "
+                         r"IF EXISTS\.\s*"))
+_RESP_TAIL = re.compile(r",\s*(?:taskStatus|operationStarted|operationCompleted|displayMessage|"
+                        r"diagnosticInfo|errorDetailsJson)\b.*", re.S)
+
+
+def _squash_sql(sql: str) -> str:
+    """SQL with every space and line break gone, lowercased: the same query compares equal
+    however ThoughtSpot re-spaced it in the message."""
+    import html as _html
+    return re.sub(r"\s+", "", _html.unescape(_BR.sub(" ", str(sql or "")))).rstrip(";").lower()
+
+
+def sql_view_for_failure(msg: str, views: Dict[str, str]):
+    """The name of the view in `views` ({name: SQL as it shipped}) whose query `msg` reports as
+    failed, or None when the message carries no SQL or no single view matches it. An exact match
+    wins; otherwise the view sharing the longest opening with the reported SQL, when that is
+    unique and long enough not to be a common "SELECT" prefix."""
+    m = _SQLV_FAILED_SQL.search(str(msg or ""))
+    if not m or not views:
+        return None
+    got = _squash_sql(m.group(1))
+    exact = [n for n, q in views.items() if q and _squash_sql(q) == got]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    scores = []
+    for n, q in views.items():
+        want = _squash_sql(q)
+        k = 0
+        while k < min(len(want), len(got)) and want[k] == got[k]:
+            k += 1
+        scores.append((k, n))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < 40 or (len(scores) > 1 and scores[1][0] == scores[0][0]):
+        return None
+    return scores[0][1]
+
+
+def sql_failure_reason(msg: str) -> str:
+    """The warehouse's own reason a view's query failed, without the SQL, the driver's response
+    wrapper, Java class names, Databricks' generic hints or the stack trace. Falls back to the
+    message up to its first stack frame when it isn't in the shape above."""
+    s = _BR.sub("\n", str(msg or ""))
+    m = (re.search(r"errorMessage:(.*)", s, re.S) or re.search(r"Error Message:(.*)", s, re.S))
+    tail = m.group(1) if m else s
+    tail = _STACK_FRAME.split(tail, 1)[0]
+    tail = _JAVA_CLASS.sub("", tail)
+    tail = re.sub(r"Error running query:\s*", "", tail)
+    tail = re.sub(r"(\[[A-Z_][A-Z0-9_.]*\])\s*\1", r"\1", tail)
+    for _h in _DBX_HINTS:
+        tail = _h.sub("", tail)
+    tail = _RESP_TAIL.sub("", tail).strip().rstrip("])").strip()
+    lines = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
+    return "\n".join(lines) or _STACK_FRAME.split(s, 1)[0].strip()
 
 
 def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection=""):
@@ -880,7 +1083,9 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
             doc = _parse_edoc(item)
         except Exception:  # malformed edoc — skip, don't crash the diff
             continue
-        t = (doc or {}).get("table")
+        # A SQL View's map entry is the set of names its query returns on the target (see
+        # sql_view.output_columns), so a declared column outside it is missing in the same sense.
+        t, _ck, _pk = physical_table(doc or {})
         if not t or not t.get("name"):
             continue
         key = t["name"].strip().lower()
@@ -890,8 +1095,9 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
             wh = fallback_map.get(key)
         if not wh:
             continue  # warehouse couldn't be read and no fallback -> cannot assert anything
-        for c in t.get("columns", []) or []:
-            dbn = (c.get("db_column_name") or c.get("name") or "").strip()
+        _sql = t.get("sql_query") if _ck == "sql_view_columns" else None
+        for c in t.get(_ck, []) or []:
+            dbn = (c.get(_pk) or c.get("name") or "").strip()
             if not dbn or dbn.lower() in wh:
                 continue
             db, sch = t.get("db", ""), t.get("schema", "")
@@ -908,6 +1114,10 @@ def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection="")
                 f["caveat"] = ("could not read the warehouse for this table — based on the target's "
                                "modeled columns, so a column that exists in the warehouse but isn't "
                                "modeled could show here. Verify before dropping.")
+            elif _sql and names_output(_sql, dbn) and remove_output(_sql, dbn) is None:
+                f["caveat"] = ("the SQL View's query uses this column beyond its select list (a "
+                               "join, a filter, an expression), so dropping it can't take it out of "
+                               "the query. Give the view its own SQL for the target instead.")
             findings.append(f)
     return findings
 
@@ -988,13 +1198,13 @@ def recased_columns(source_items, shipped_items):
         out = {}
         for it in items or []:
             try:
-                t = (_parse_edoc(it) or {}).get("table") or {}
+                t, _ck, _pk = physical_table(_parse_edoc(it) or {})
             except Exception:
                 continue
-            if t.get("name"):
+            if t and t.get("name"):
                 out[t["name"].strip().lower()] = (t["name"], {
-                    (c.get("name") or "").strip().lower(): c.get("db_column_name") or ""
-                    for c in t.get("columns", []) or []})
+                    (c.get("name") or "").strip().lower(): c.get(_pk) or ""
+                    for c in t.get(_ck, []) or []})
         return out
     src, shipped = _cols(source_items), _cols(shipped_items)
     events = []
@@ -1022,7 +1232,7 @@ def warehouse_case_findings(items, cdw_map, fallback_map=None, connection=""):
             doc = _parse_edoc(item)
         except Exception:
             continue
-        t = (doc or {}).get("table")
+        t, _ck, _pk = physical_table(doc or {})
         if not t or not t.get("name"):
             continue
         key = t["name"].strip().lower()
@@ -1032,8 +1242,8 @@ def warehouse_case_findings(items, cdw_map, fallback_map=None, connection=""):
             wh = fallback_map.get(key)
         if not wh:
             continue
-        for c in t.get("columns", []) or []:
-            dbn = (c.get("db_column_name") or "").strip()
+        for c in t.get(_ck, []) or []:
+            dbn = (c.get(_pk) or "").strip()
             actual = wh.get(dbn.lower()) if dbn else None
             if not actual or actual == dbn:
                 continue
@@ -1310,6 +1520,20 @@ def drop_columns(items, columns):
     # the surfacing model column is removed, inside the fixpoint loop.)
     all_docs = [_parse_edoc(it) for it in items]
     removed = set(targets) | _resolve_display_names(all_docs, targets)
+    # A qualified drop names the column the way the warehouse checks do, by its PHYSICAL name
+    # (db_column_name, or a SQL View's sql_output_column), but a model's column_id points at the
+    # table column's LOGICAL name. Where the two differ ("Region Name" over Region_Name), add the
+    # logical name too, or the table column goes and the model column is left pointing at nothing.
+    for _d in all_docs:
+        _t, _ck, _pk = physical_table(_d)
+        if not _t:
+            continue
+        _tl = (_t.get("name") or "").strip().lower()
+        for _c in _t.get(_ck) or []:
+            _phys = (_c.get(_pk) or "").strip().lower()
+            _logical = (_c.get("name") or "").strip().lower()
+            if _phys and _logical and (_tl, _phys) in removed_qual:
+                removed_qual.add((_tl, _logical))
 
     man = {"columns": 0, "joins": 0, "formulas": [], "vizzes": 0,
            "column_names": [], "join_names": []}   # names: so a drop can be itemized, not just counted
@@ -1391,21 +1615,32 @@ def drop_columns(items, columns):
                     man["joins"] += len(mt["joins"]) - len(_kept_j)
                     mt["joins"] = _kept_j
 
-        t = doc.get("table")
-        if t and t.get("columns") is not None:
+        t, _ck, _pk = physical_table(doc)
+        if t and t.get(_ck) is not None:
             _tl = (t.get("name", "") or "").strip().lower()
             def _drop_phys(c):
                 nm = (c.get("name", "") or "").lower()
-                dbn = (c.get("db_column_name", "") or "").lower()
+                dbn = (c.get(_pk, "") or "").lower()
                 if nm in targets or dbn in targets:
                     return True   # bare name — any table
                 return (_tl, nm) in removed_qual or (_tl, dbn) in removed_qual   # qualified — this table
-            _keep_t = [c for c in t["columns"] if not _drop_phys(c)]
-            for c in t["columns"]:
+            _keep_t = [c for c in t[_ck] if not _drop_phys(c)]
+            for c in t[_ck]:
                 if c not in _keep_t:
-                    man["column_names"].append(f"{t.get('name','')}.{c.get('name') or c.get('db_column_name','')}")
-            man["columns"] += len(t["columns"]) - len(_keep_t)
-            t["columns"] = _keep_t
+                    man["column_names"].append(f"{t.get('name','')}.{c.get('name') or c.get(_pk,'')}")
+                    # A SQL View's column that a select item returns comes out of the query too,
+                    # when that is safe; one from a `*` needs nothing (an extra output is allowed).
+                    # Otherwise the query keeps it, and the drop report says so.
+                    _out = c.get(_pk) or c.get("name") or ""
+                    _sql = t.get("sql_query") if _ck == "sql_view_columns" else None
+                    if _sql and names_output(_sql, _out):
+                        _new = remove_output(_sql, _out)
+                        if _new is None:
+                            man.setdefault("sql_kept", []).append(f"{t.get('name','')}.{_out}")
+                        else:
+                            t["sql_query"] = _new
+            man["columns"] += len(t[_ck]) - len(_keep_t)
+            t[_ck] = _keep_t
 
         lb = doc.get("liveboard")
         if lb and lb.get("visualizations") is not None:
@@ -1451,7 +1686,7 @@ _WH_TO_TS_TYPE = {
     "date": "DATE",
     "timestamp": "DATE_TIME", "timestamp_ntz": "DATE_TIME", "datetime": "DATE_TIME",
     # TS TOKENS round-trip to themselves. Not every type source hands back a raw warehouse string:
-    # the connection/search COLUMN path reports the connection's own token (GSK's PATIENT_AGE reads
+    # the connection/search COLUMN path reports the connection's own token (the customer's PATIENT_AGE reads
     # as INT64, not bigint) and the modeled fallback reads TML data_type. Without these the mapping
     # returns "" for those sources, and a caller that compares tokens would silently stop flagging.
     "int32": "INT32", "int64": "INT64", "int16": "INT32", "date_time": "DATE_TIME",
@@ -1474,7 +1709,7 @@ _TYPE_FAMILY = {
 
 # Storage CLASS — the granularity at which ThoughtSpot actually rejects a type.
 #
-# Evidence, from every hard 14536 in ~2 months of real GSK runs (tests/corpus): BOOL vs non-bool,
+# Evidence, from every hard 14536 in ~2 months of real customer runs (tests/corpus): BOOL vs non-bool,
 # VARCHAR vs number (x5), and DOUBLE vs INT64 (PATIENT_AGE). Not one failure was an INTEGER WIDTH
 # difference — int vs bigint, INT32 vs INT64 — in any run.
 #
@@ -1544,8 +1779,8 @@ def warehouse_type_findings(items, type_map, connection=""):
     column absent from the map, is skipped.
 
     Compare on the TOKEN, not the coarse FAMILY. Family compare was too loose: DOUBLE vs bigint
-    are both "num", so it stayed silent on a real hard failure — GSK 2026-09-11, PATIENT_AGE:
-    "DataType DOUBLE does not match CDW DataType ... fact_subnational_patient_bridge_respbio_br.
+    are both "num", so it stayed silent on a real hard failure — customer run 2026-09-11, PATIENT_AGE:
+    "DataType DOUBLE does not match CDW DataType ... fact_subnational_patient_bridge_alpha_br.
     PATIENT_AGE", which killed the table and cascaded into the model that used it, while the drift
     table rendered EMPTY. Token compare still absorbs the false positive family compare was added
     for: Databricks `int` and TML `INT32` both normalise to INT32, so INT-vs-INT32 stays quiet."""
@@ -1857,7 +2092,7 @@ def restore_unneeded_type_changes(items, source_items):
 
     Compares the bundle against the RAW SOURCE TML. A column whose type differs from the source
     but stays in the same storage CLASS (int / float / str / bool / date) was rewritten for no
-    reason the platform cares about — INT64 to INT32 being the case that reached GSK — so the
+    reason the platform cares about — INT64 to INT32 being the case that reached the customer — so the
     source's own type is restored. A difference that crosses a class (VARCHAR to INT64) is a
     deliberate realignment and is left alone.
 
@@ -1959,16 +2194,16 @@ def recase_columns(items, case_map):
     out, n = [], 0
     for item in items:
         doc = _parse_edoc(item)
-        t = doc.get("table")
-        if t and t.get("columns"):
+        t, _ck, _pk = physical_table(doc)
+        if t and t.get(_ck):
             cc = case_map.get((t.get("name", "") or "").strip().lower())
             if cc:
-                for col in t["columns"]:
-                    dbn = col.get("db_column_name")
+                for col in t[_ck]:
+                    dbn = col.get(_pk)
                     if dbn:
                         tgt = cc.get(dbn.strip().lower())
                         if tgt and tgt != dbn:
-                            col["db_column_name"] = tgt
+                            col[_pk] = tgt
                             n += 1
         out.append({**item, "edoc": json.dumps(doc)})
     return out, n
@@ -2027,8 +2262,8 @@ def _refs_table_prefix(obj, table_targets):
 def _aliases_of(docs, table_targets):
     """The aliases a model gives the target tables. A model that uses a table twice names each
     copy by its alias, and its columns, joins and formulas refer to `[alias::col]`, never to the
-    table name, so a table drop has to treat every alias as the table. (GSK 2026-11-06: pruning
-    dim_launch_date_alignment_sob left `dim_launch_date_alignment_sob (Monthly)::LAUNCH_MONTH_NUMBER`
+    table name, so a table drop has to treat every alias as the table. (customer run 2026-11-06: pruning
+    dim_launch_date_alignment_bkg left `dim_launch_date_alignment_bkg (Monthly)::LAUNCH_MONTH_NUMBER`
     behind, and ThoughtSpot refused the model with 14547.)"""
     out = set()
     for doc in docs:
@@ -2080,7 +2315,7 @@ def _surfaces_dropped_formula(col, dropped_fids, dropped_fnames):
     a matching `name`. drop_columns() has always handled all three; drop_tables() checked only
     `formula_id`, so pruning a whole table removed the formula and left its column behind pointing
     at nothing. ThoughtSpot reports that as "Unable to create model column(s). These column_id/
-    formula_id values are incorrect" — the same shape as the GSK failure — or as an opaque schema
+    formula_id values are incorrect" — the same shape as the customer failure — or as an opaque schema
     validation error. Found by the property suite, not in the field."""
     fid = (col.get("formula_id", "") or "").strip().lower()
     if fid and fid in dropped_fids:
@@ -2214,7 +2449,10 @@ def drop_tables(items, table_names):
             if isinstance(mts, list):
                 kept_mt = []
                 for mt in mts:
-                    if (mt.get("name", "") or "").strip().lower() in targets:
+                    # By table name every entry of the table goes (its aliases are in `targets`
+                    # too); by alias only that entry, for an alias cut off while the table stays.
+                    if ((mt.get("name", "") or "").strip().lower() in targets
+                            or (mt.get("alias", "") or "").strip().lower() in targets):
                         summary["tables"] += 1
                         continue   # drop the whole table entry (its joins go with it)
                     if isinstance(mt.get("joins"), list):

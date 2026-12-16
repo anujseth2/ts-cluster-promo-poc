@@ -12,13 +12,13 @@ def test_a_team_with_only_tags_is_scoped_as_before():
 
 
 def test_an_ad_group_team_lists_what_its_members_created():
-    s = ts.scope_of({"ad_group": " Respiratory Authors "})
-    row = {"name": "Respiratory Authors", "users": [{"name": "b.user"}, {"name": "a.user"}],
-           "sub_groups": [{"name": "Respiratory Contractors"}]}
-    users, subs = ts.resolve_authors(s, {"Respiratory Authors": row}.get)
+    s = ts.scope_of({"ad_group": " Analytics Authors "})
+    row = {"name": "Analytics Authors", "users": [{"name": "b.user"}, {"name": "a.user"}],
+           "sub_groups": [{"name": "Analytics Contractors"}]}
+    users, subs = ts.resolve_authors(s, {"Analytics Authors": row}.get)
     assert users == ["a.user", "b.user"]
-    assert subs == ["Respiratory Contractors"], "nested groups are reported, not silently dropped"
-    assert ts.describe(s) == "created by members of AD group `Respiratory Authors`"
+    assert subs == ["Analytics Contractors"], "nested groups are reported, not silently dropped"
+    assert ts.describe(s) == "created by members of AD group `Analytics Authors`"
 
 
 def test_group_and_tags_together_are_described_as_both():

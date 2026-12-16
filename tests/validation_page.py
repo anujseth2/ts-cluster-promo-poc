@@ -9,7 +9,7 @@ Runs the real app.py with Streamlit's AppTest, sealed off from every cluster and
   * every TS_* / GITHUB_* / DATABRICKS* variable is replaced, so no real token is in reach;
   * sockets are blocked, so a missed patch fails the test instead of reaching a cluster.
 
-The scenario is GSK's shape on a small scale. The promotion dropped `fact_sales::region`, which
+The scenario is the customer's shape on a small scale. The promotion dropped `fact_sales::region`, which
 the target warehouse lacks, and the target refuses to lose it (14544) because two of its objects
 use it: "Their Answer", and "Other Model", which joins `dim_reg` on region and has a board
 hanging off it. The dry run also found `fact_sales::week` missing from the target warehouse.

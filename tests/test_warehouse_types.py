@@ -2,7 +2,7 @@
 L1 tests for the warehouse column-TYPE reads that back the type-mismatch (14536) panel.
 
 Both paths are pure once the network boundary is stubbed:
-  - databricks_direct.hive_column_types → Databricks DESCRIBE (the hive_metastore path GSK uses,
+  - databricks_direct.hive_column_types → Databricks DESCRIBE (the hive_metastore path the customer uses,
     because connection/search 504s on hive).
   - TSClient.connection_column_types  → connection/search COLUMN (Unity Catalog / Snowflake / …).
 

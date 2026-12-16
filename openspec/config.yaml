@@ -1,7 +1,7 @@
 schema: spec-driven
 
 context: |
-  Customers (GSK first) run this Streamlit app on their own Windows machines, so a regression
+  Customers run this Streamlit app on their own Windows machines, so a regression
   reaches a customer directly.
   These safeguards must never weaken: typing DELETE before any write to the target cluster; a
   separate acknowledgement when a join key is removed; a snapshot of every target object before
@@ -11,7 +11,7 @@ context: |
   (services/team_choices.py), skip_columns, prune_tables, realign_types, the recase maps, and the
   validation and discovery results that _prepare_bundle clears on a rebuild.
   Tests run with /usr/bin/python3 -m pytest -q (Apple Python 3.9; the Homebrew Pythons on this
-  machine are broken). The tests/test_gsk_replay_*.py files replay real customer runs and must keep
+  machine are broken). The tests/test_replay_*.py files replay real customer runs and must keep
   passing.
   "Verified" means a live run on ps-internal through the real UI, a real import, and an idempotent
   re-run. Scenarios that build and clean up test content are in

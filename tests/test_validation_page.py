@@ -44,6 +44,32 @@ def test_nothing_is_written_to_the_real_config_or_logs(tmp_path, monkeypatch):
                    and "invalid" not in v for k, v in os.environ.items())
 
 
+# ── Next follows the latest validation ────────────────────────────────────────────────────────
+
+def test_next_stays_locked_after_a_dry_run_that_found_blocking_issues(tmp_path, monkeypatch):
+    p = Page(tmp_path, monkeypatch).run()
+    assert p.button("next_3").disabled
+
+
+def test_next_opens_after_a_clean_dry_run(tmp_path, monkeypatch):
+    from validation_page import dry_run_state
+    s = dry_run_state()
+    s.update(validation_errors=[], validation_ok=["(discovered clean)"], discovered_findings=[],
+             discovered_meta={"clean": True, "passes": 1, "reason": "clean"})
+    p = Page(tmp_path, monkeypatch, state=s).run()
+    assert not p.button("next_3").disabled
+
+
+def test_warnings_alone_do_not_lock_next(tmp_path, monkeypatch):
+    from validation_page import dry_run_state
+    s = dry_run_state()
+    s.update(discovered_findings=[{"kind": "measure_to_attribute", "severity": "warning",
+                                   "object": "fact_sales", "column": "amount"}],
+             discovered_meta={"clean": True, "passes": 1, "reason": "clean"})
+    p = Page(tmp_path, monkeypatch, state=s).run()
+    assert not p.button("next_3").disabled
+
+
 # ── 4. the single action in dry-run mode ──────────────────────────────────────────────────────
 # Its DELETE box and join-key tick sit by the bottom button, keyed to the plan they confirm.
 from validation_page import ERR_14544, ok_all  # noqa: E402
@@ -201,7 +227,8 @@ def test_both_parts_run_target_first_then_bundle_then_one_validation(tmp_path, m
     assert len(p.log("validate_runs.jsonl")) == 1
     assert "The validation passed." in p.texts()
     p.refresh()
-    assert p.state("discovered_meta") is None and p.button("next_3").disabled
+    assert p.state("discovered_meta") is None
+    assert not p.button("next_3").disabled, "a clean apply-and-revalidate opens Next"
     assert "Validation passed" in p.texts() and p.checkbox("casc_pick_om") is None
 
 
@@ -236,6 +263,25 @@ def test_a_write_failing_partway_leaves_the_bundle_and_offers_no_stale_plan(tmp_
     assert p.button("next_3").disabled, "Next waits for Validate against target"
 
 
+def test_a_snapshot_keeps_non_ascii_tml_as_utf8(tmp_path, monkeypatch):
+    """The saved TML is the only way back, and a target object can hold any character. Saved
+    in the machine's default instead (cp1252 on Windows), ✓ and 東京 fail and stop the clean-up."""
+    from validation_page import dry_run_state
+    label = "Région ✓ 東京"
+    s = dry_run_state()
+    s["wh_drop_selected"] = {"fact_sales::week"}
+    p = Page(tmp_path, monkeypatch, state=s)
+    p.target.objects["om"]["tml"] = p.target.objects["om"]["tml"].replace("Region Label", label)
+    _tick(p.run(), "om")
+    _confirm(p)
+    _apply(p).click()
+    p.run()
+    assert ("apply", "om") in p.target.writes(), "the clean-up ran instead of stopping"
+    saved = [f.read_bytes().decode("utf-8") for f in (p.dir / "logs" / "snapshots").rglob("*")
+             if f.is_file()]
+    assert any(label in t for t in saved), "the snapshot holds the label as UTF-8"
+
+
 def test_a_target_still_catching_up_is_not_shown_as_passed(tmp_path, monkeypatch):
     p = _tick(_page(tmp_path, monkeypatch), "a1")
     lag = ERR_14544.replace("<li>Other Model</li>", "")
@@ -266,6 +312,7 @@ def test_a_drop_that_blocks_on_another_target_object_is_reported_as_blocked(
     assert len(p.state("validation_errors")) == 1
     p.refresh()
     assert "Another Model" in p.texts() and "Validation passed" not in p.texts()
+    assert p.button("next_3").disabled, "a blocked re-validation keeps Next locked"
 
 
 def test_drops_only_asks_no_delete_and_matches_apply_all(tmp_path, monkeypatch):

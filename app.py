@@ -15,6 +15,7 @@ from services.ts_client import TSClient
 from services.git_client import GitClient
 from services.tml_transformer import (
     detect_issues,
+    export_failures,
     transform_items,
     extract_model_refs,
     items_to_files,
@@ -22,10 +23,12 @@ from services.tml_transformer import (
     parse_feedback_items,
     feedback_key,
     filter_feedback,
+    unpromotable_objects,
+    SQL_UNQUALIFIED,
 )
 from services.resolution_apply import (
     CLEANUP_CACHE_KEYS, record_drop, recase_map, collect_ticks, bundle_part, remember, settle,
-    is_empty,
+    is_empty, next_unlocked,
 )
 from services.import_diagnostics import (
     classify_import_errors, drop_columns, silent_drop_findings, column_dependents, column_usage,
@@ -40,10 +43,10 @@ from services.import_diagnostics import (
     blocking, warnings_only, is_blocking_result, drop_column_properties,
     distinct_causes, rejected_for_others, warehouse_case_findings, recased_columns,
     column_roles, measure_note, converted_measures,
-    all_or_none_outcome, NOT_IMPORTED,
+    all_or_none_outcome, NOT_IMPORTED, sql_view_for_failure, sql_failure_reason,
 )
 from services.target_cascade import (
-    plan_tree, subtree_actions, tree_lines, delete_after_snapshot,
+    plan_tree, subtree_actions, tree_lines,
     run_plan, plan_signature, join_key_signature,
 )
 from services.table_matcher import column_signature
@@ -59,6 +62,8 @@ from services.joins import (
     describe_join_block,
 )
 from services import team_choices
+from services.sql_view import (rewrite_locations, sources as sql_sources, output_columns,
+                               names_output)
 from services.connection_map import (
     connections_in, saved_map, effective_map, unmapped as unmapped_connections, target_for,
     saved_locations, locations_by_connection, target_copies, effective_locations,
@@ -81,7 +86,7 @@ DIRECTIONS = allowed_directions(CLUSTERS, forbidden_pairs(os.environ))
 # config/teams.json is TRACKED and holds the shipped defaults. The live config is
 # config/teams.local.json, which is gitignored. Keeping them apart is not tidiness: the moment
 # anyone edits their teams against a real cluster, a tracked config file diverges from the repo
-# and every subsequent `git pull` refuses to merge. That is exactly what stalled the GSK box
+# and every subsequent `git pull` refuses to merge. That is exactly what stalled the customer's machine
 # repeatedly, and no sequence of git commands fixes it while the file stays tracked.
 TEAMS_FILE  = Path(__file__).parent / "config" / "teams.json"
 TEAMS_LOCAL = Path(__file__).parent / "config" / "teams.local.json"
@@ -106,16 +111,17 @@ def teams_path() -> Path:
     """
     if not TEAMS_LOCAL.exists():
         TEAMS_LOCAL.parent.mkdir(parents=True, exist_ok=True)
-        TEAMS_LOCAL.write_text(TEAMS_FILE.read_text() if TEAMS_FILE.exists() else "{}")
+        seed = TEAMS_FILE.read_text(encoding="utf-8") if TEAMS_FILE.exists() else "{}"
+        TEAMS_LOCAL.write_text(seed, encoding="utf-8")
     return TEAMS_LOCAL
 
 
 def load_teams() -> dict:
-    return json.loads(teams_path().read_text())
+    return json.loads(teams_path().read_text(encoding="utf-8"))
 
 
 def save_teams(teams: dict):
-    teams_path().write_text(json.dumps(teams, indent=2))
+    teams_path().write_text(json.dumps(teams, indent=2), encoding="utf-8")
 
 
 def get_env(key: str) -> str:
@@ -451,7 +457,7 @@ def _log_validate(files, results):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "validate_runs.jsonl", "a") as fh:
+        with open(logdir / "validate_runs.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -491,7 +497,7 @@ def _log_discovery_pass(passes, errs, found, drop_set, viz_set, man, removed):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "discovery.jsonl", "a") as fh:
+        with open(logdir / "discovery.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -518,7 +524,7 @@ def _log_target_delete(host, team, rows, results, snapshot=None):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "target_deletes.jsonl", "a") as fh:
+        with open(logdir / "target_deletes.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
     except Exception:
         pass
@@ -564,7 +570,7 @@ def _log_apply_detail(tag, drop_set, man, pruned, items):
     try:
         logdir = Path(__file__).parent / "logs"
         logdir.mkdir(exist_ok=True)
-        with open(logdir / "apply_detail.jsonl", "a") as fh:
+        with open(logdir / "apply_detail.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, default=str) + "\n")
     except Exception:
         pass
@@ -633,16 +639,63 @@ def _choices_snapshot() -> dict:
     """This run's choices in the shape they are remembered in (see services/team_choices)."""
     src_case = (st.session_state.get("_source_case_durable")
                 or st.session_state.get("_source_col_map") or {})
+    # A recasing approved in an earlier run keeps the casing it was remembered with when this
+    # run's warehouse read doesn't cover its table (another model's promotion). Without this,
+    # reading the warehouse for one model saved the team's recasings for every other model away.
+    remembered = (st.session_state.get("_choices_remembered") or {}).get("recase_source") or {}
     rec_src = {}
     for _sk in st.session_state.get("recase_approved") or set():
         _t, _, _c = _sk.partition("::")
-        _v = (src_case.get(_t) or {}).get(_c)
+        _v = (src_case.get(_t) or {}).get(_c) or remembered.get(_sk)
         if _v:
             rec_src[_sk] = _v
     return {"drop_columns": sorted(st.session_state.get("skip_columns") or set()),
             "realign_types": dict(st.session_state.get("realign_types") or {}),
             "recase_source": rec_src,
             "recase_target": dict(st.session_state.get("recase_target_approved") or {})}
+
+
+# Everything one promotion leaves in the session: the bundle, its validation, the source
+# warehouse read, what was dropped, the import and the share plan. A fresh fetch clears it, and
+# so does a changed selection: otherwise the next model showed the previous model's source
+# read ("Read 29 source table(s)" for a 5-table model) and its dropped and cascade names.
+_PROMOTION_STATE = (
+    "dep_info",
+    "_resolved_key", "excluded",
+    "_promo_id2name", "_promo_present", "obj_id_status",
+    "table_alignment", "transformed_items", "import_results", "recon_report",
+    "_rs_rows",
+    "_rs_added",
+    # A fresh fetch is a new promotion. Without these, Git Operations kept
+    # showing the previous run's "Import complete." and no import button.
+    "import_phase", "import_core_results", "import_leaf_files",
+    "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
+    "_merged_bundle_sig",
+    # The sidebar's connection rows come from these. Left behind, a fetch
+    # that finds nothing (e.g. an AD group that doesn't exist) still showed
+    # the previous run's source connection.
+    "_export_conn_names", "_selected_conn_names", "_selected_conn_err",
+    "_sel_tables", "_sel_target_err",
+    "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
+    "_landed_col_map", "dropped_cascade_names",
+    "dropped_vizs_count", "dropped_joins_count", "dropped_formula_names", "prune_summary",
+    # The last validation's run log: shown on TML Validation with its time, so a new promotion
+    # must not inherit the previous one's.
+    "_last_validate",
+    "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
+    "_include_feedback", "_export_fb_state", "_export_sel",
+    # source-CDW validation state (Increments 2 & 3) — reset for new content
+    "recase_approved", "_recase_applied_set", "_recase_events",
+    "_source_col_map", "_source_type_map", "src_drop_selected",
+    "src_type_drop_selected", "src_type_realign_selected", "_src_realign_to",
+    "realign_types", "_source_audit_dirty", "skip_selected", "skip_expanded",
+    "_skip_gen", "wh_drop_selected",
+    "tm_drop_selected", "tm_realign_selected", "_tm_realign_to",
+    "_tm_target_full", "_tm_source_full", "_target_modeled_map",
+    "_source_case_durable", "_source_read_errors", "_source_type_errors",
+    "recase_target_approved", "tc_recase_selected", "tc_drop_selected",
+    "_tc_case_to", "skip_columns", "prune_tables",
+)
 
 
 def _load_team_choices(team: str) -> None:
@@ -677,9 +730,52 @@ def _remember_choices(team: str) -> None:
         st.session_state._choices_saved = snap
 
 
+def _choices_here(ch: dict) -> dict:
+    """The team's remembered choices on THIS promotion's tables, in the remembered shape. The
+    team's choices cover every model it has promoted; the rest change nothing in this run."""
+    ch = ch or {}
+    out = {"drop_columns": sorted(_on_promotion_tables(ch.get("drop_columns")))}
+    for k in ("realign_types", "recase_source", "recase_target"):
+        d = ch.get(k) or {}
+        here = _on_promotion_tables(d)
+        out[k] = {kk: v for kk, v in d.items() if str(kk) in here}
+    return out
+
+
+def _forget_choices_here() -> None:
+    """Forget every choice on this promotion's tables, remembered or made in this run, and keep
+    the team's choices for its other models' tables. Forgetting the whole team's record from one
+    promotion would undo decisions taken for models this run never showed."""
+    for name in ("skip_columns", "dropped_col_names", "recase_approved"):
+        cur = st.session_state.get(name)
+        if cur:
+            st.session_state[name] = {str(x) for x in cur} - _on_promotion_tables(cur)
+    for name in ("realign_types", "recase_target_approved"):
+        cur = st.session_state.get(name)
+        if cur:
+            gone = _on_promotion_tables(cur)
+            st.session_state[name] = {k: v for k, v in cur.items() if str(k) not in gone}
+    tables = _promotion_tables()
+    dur = st.session_state.get("_source_case_durable")
+    if dur and tables:
+        st.session_state._source_case_durable = {
+            t: v for t, v in dur.items() if str(t).strip().lower() not in tables}
+    else:
+        st.session_state.pop("_source_case_durable", None)
+    st.session_state.pop("prune_tables", None)     # session only (D7), never remembered
+    rem = st.session_state.get("_choices_remembered") or {}
+    here = _choices_here(rem)
+    st.session_state._choices_remembered = {
+        "drop_columns": [x for x in rem.get("drop_columns") or []
+                         if x not in set(here["drop_columns"])],
+        **{k: {kk: v for kk, v in (rem.get(k) or {}).items() if kk not in here[k]}
+           for k in ("realign_types", "recase_source", "recase_target")}}
+
+
 def _remembered_panel(where: str) -> None:
-    """Say which of the team's earlier choices this run started with, and offer to forget them."""
-    ch = st.session_state.get("_choices_remembered") or {}
+    """Say which of the team's earlier choices this run started with, and offer to forget them.
+    Only the ones on this promotion's tables: the others change nothing here."""
+    ch = _choices_here(st.session_state.get("_choices_remembered"))
     lines = team_choices.describe(ch)
     if not lines:
         return
@@ -690,17 +786,16 @@ def _remembered_panel(where: str) -> None:
     with st.expander(f"Applied from this team's earlier runs: {len(lines)} choice(s)",
                      expanded=bool(keys)):
         st.caption("Made and approved in an earlier run of this team's content, so this run didn't "
-                   "ask again. Each one only applies where that table and column turn up.")
+                   "ask again. Only the ones on this promotion's tables are listed.")
         for _ln in lines:
             st.markdown(f"- {_ln}")
         if keys:
             st.warning("\n\n".join(keys) + "\n\nTo keep one, use **Put back** under **Skip specific "
                        "columns** on TML Validation, or forget all of these below.")
-        if st.button("Forget these and start fresh", key=f"forget_choices_{where}"):
-            for _k in ("skip_columns", "dropped_col_names", "prune_tables", "realign_types",
-                       "recase_target_approved", "recase_approved", "_source_case_durable"):
-                st.session_state.pop(_k, None)
-            st.session_state._choices_remembered = team_choices.empty()
+        if st.button("Forget these and start fresh", key=f"forget_choices_{where}",
+                     help="Forgets the choices listed here for the whole team. The team's choices "
+                          "for tables this promotion doesn't include are kept."):
+            _forget_choices_here()
             st.session_state._conn_dirty = True   # rebuild the bundle without them
             st.rerun()
 
@@ -713,8 +808,11 @@ def _put_back(key: str) -> None:
     for name in ("skip_columns", "dropped_col_names"):
         if st.session_state.get(name):
             st.session_state[name] = {x for x in st.session_state[name] if str(x).strip().lower() != k}
+    # The tables it cut off, and the aliases (an alias it cut off while its table stays joined
+    # through another one is pruned by its own name).
     cut = {t.strip().lower() for m in join_key_impact(
-        st.session_state.get("_source_raw_items") or [], {key}) for t in m["cut_off_tables"]}
+        st.session_state.get("_source_raw_items") or [], {key})
+        for t in list(m["cut_off_tables"]) + list(m["cut_off"])}
     if cut and st.session_state.get("prune_tables"):
         st.session_state.prune_tables = {t for t in st.session_state.prune_tables
                                          if t.strip().lower() not in cut}
@@ -775,6 +873,129 @@ def _target_confirm(acts, prefix) -> bool:
     return typed.strip().upper() == "DELETE" and bool(ack)
 
 
+def _plan_line_html(text):
+    """A plan line for the indented HTML rows: escaped, with its **bold** markers made bold
+    (markdown is not rendered inside raw HTML, so they showed as literal asterisks)."""
+    import html
+    import re
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(text)))
+
+
+def _gop_tml(client):
+    """id -> the object's current TML on the target, or None when it cannot be read."""
+    def _f(i):
+        try:
+            r = client.export_tml([i])
+            it = r if isinstance(r, list) else r.get("object", [])
+            return it[0].get("edoc") if it else None
+        except Exception:
+            return None
+    return _f
+
+
+def _gop_deps(client):
+    """id -> what is built on it. NOT caught, as in 2c: an unreadable dependents call read as
+    "nothing hangs off it" would let a plan run and leave the real dependents blocking."""
+    def _f(i):
+        m = client.list_dependents([i]) or {}
+        return [d for v in m.values() for d in (v or [])]
+    return _f
+
+
+def _gop_validate(client):
+    """edoc -> (ok, message) from a VALIDATE_ONLY import. WARNING passes, as in 2c."""
+    def _f(edoc):
+        try:
+            r = client.import_tml([edoc], policy="VALIDATE_ONLY")
+        except Exception as e:
+            return False, str(e)
+        bad = [x for x in r if (x.get("status") or "").upper() not in ("OK", "WARNING")]
+        return (False, bad[0].get("error") or "the target rejected it") if bad else (True, "")
+    return _f
+
+
+def _promotion_tables() -> set:
+    """Lowercased name of every table this promotion exported, read from the raw source export,
+    so a table pruned out of the bundle still counts. Empty before the first export."""
+    return set(_source_table_coords()) | {str(t).strip().lower()
+                                          for t in (st.session_state.get("prune_tables") or ())}
+
+
+def _on_promotion_tables(cols) -> set:
+    """The columns (`table::col`) that sit on THIS promotion's tables; a bare name is kept.
+
+    The team's remembered choices cover every model it has promoted, so read whole they made a
+    5-table promotion report another model's 12 drops and scan (and offer to clean up) that
+    other model's objects on the target. With no export to scope by, everything is kept: a scan
+    that looks at too much is safe, one that looks at nothing reads as "nothing depends on it"."""
+    cols = {str(x) for x in (cols or ())}
+    tables = _promotion_tables()
+    if not tables:
+        return cols
+    return {d for d in cols if "::" not in d or d.split("::")[0].strip().lower() in tables}
+
+
+def _drops_here() -> set:
+    """The dropped columns (`table::col`) on THIS promotion's tables."""
+    return _on_promotion_tables(st.session_state.get("dropped_col_names"))
+
+
+def _gop_qualified():
+    """The dropped columns as `table::col`, so a model column or join is matched on its table."""
+    return {str(x) for x in (_drops_here()
+                             | (st.session_state.get("dropped_cascade_names") or set()))
+            if "::" in str(x)}
+
+
+def _render_gop_plan(plan):
+    """Git Operations: what clearing each blocker changes on the target, ticked by root, then the
+    same confirmation and run as 2c (_target_confirm, _run_target_plan)."""
+    st.markdown("##### What clearing them changes on the target")
+    st.caption("Tick what to clear. A model loses the dropped column, and any table that leaves "
+               "dangling; answers built on it that use the column are deleted, boards lose only "
+               "the tiles that use it, and everything else built on it is kept. No model is "
+               "deleted.")
+    for b in plan.get("blocked") or []:
+        st.warning(f"**{b.get('name') or b['id']}** cannot be planned: {b['reason']}")
+    for d in plan.get("disputed") or []:
+        st.info(f"**{d.get('name') or d['id']}** was listed as using the column, but its TML "
+                "shows no reference to it, so nothing is planned for it.")
+    picked = []
+    for ln in tree_lines(plan["roots"], plan["nodes"]):
+        if ln["tickable"]:
+            if st.checkbox(ln["text"], key=f"gop_pick_{ln['id']}"):
+                picked.append(ln["id"])
+        else:
+            st.markdown(f"<div style='margin-left:2.2rem;opacity:.75;font-size:.9em'>"
+                        f"↳ {_plan_line_html(ln['text'])}</div>", unsafe_allow_html=True)
+    acts = subtree_actions(plan["nodes"], picked)
+    if not acts:
+        return
+    ns = sum(1 for a in acts if a["action"] == "strip_columns")
+    nt = sum(1 for a in acts if a["action"] == "remove_tiles")
+    nd = sum(1 for a in acts if a["action"] == "delete")
+    ok = _target_confirm(acts, "gop")
+    if st.button(f"Apply: {ns} model(s) changed, {nt} board(s) trimmed, {nd} deleted",
+                 key="gop_apply", disabled=not ok):
+        tc = target_client()
+        with st.status("Changing the target…", expanded=True) as box:
+            out = _run_target_plan({"actions": acts, "client": tc, "fetch_tml": _gop_tml(tc),
+                                    "validate": _gop_validate(tc),
+                                    "authors": plan.get("authors") or {}}, box.write)
+            box.update(label=out["reason"],
+                       state="complete" if out["status"] == "applied" else "error")
+        # run_plan stops at the first failed write and names it in `reason`; a plan that does
+        # not validate lists each object's error in `problems` and changes nothing.
+        st.session_state._tgt_del_last = {
+            "status": out["status"], "reason": out["reason"], "snap": out.get("snapshot_dir"),
+            "failed": [(q.get("name") or q.get("id"), q.get("error"))
+                       for q in out.get("problems") or []]}
+        if out["status"] == "applied":
+            st.session_state._tgt_dep_rows = None
+            st.session_state._tgt_dep_plan = None
+        st.rerun()
+
+
 def _run_target_plan(pt, write):
     """Run a confirmed clean-up plan (`pending_target`) with every safeguard
     (target_cascade.run_plan), saving each object's TML under logs/snapshots/<time>/ first, and
@@ -786,7 +1007,7 @@ def _run_target_plan(pt, write):
 
     def _write_snap(name, text):
         snapdir.mkdir(parents=True, exist_ok=True)
-        (snapdir / name).write_text(text)
+        (snapdir / name).write_text(text, encoding="utf-8")
         return str(snapdir / name)
 
     acts = pt["actions"]
@@ -918,6 +1139,143 @@ def _name_slug(name: str) -> str:
 
 
 # ── Clients (cached per session) ──────────────────────────────────────────────
+
+def _sql_views_md(names) -> str:
+    """Select Assets: the ticked SQL Views, and what promoting one involves."""
+    return (f"**{len(names)} SQL View(s) in this promotion:** "
+            + ", ".join(f"`{n}`" for n in names)
+            + ". Each is promoted like a table. Its query is pointed at the target's catalog and "
+              "schema (the same mapping as the tables, in the sidebar), and its columns are checked "
+              "against what the query returns there. TML Validation shows each query before and "
+              "after.")
+
+
+def _sql_view_docs(items) -> dict:
+    """{view name: sql_view node} for the SQL Views among `items`."""
+    out = {}
+    for it in items or []:
+        v = _parse_edoc(it.get("edoc", "{}")).get("sql_view")
+        if isinstance(v, dict) and v.get("name"):
+            out[v["name"]] = v
+    return out
+
+
+def _render_sql_views(items) -> None:
+    """TML Validation: each SQL View's query on the source and as it ships, what was rewritten,
+    what needs a person, and where to give the view its own SQL for the target."""
+    shipped = _sql_view_docs(items)
+    if not shipped:
+        return
+    source = _sql_view_docs(st.session_state.get("_source_raw_items") or [])
+    notes = st.session_state.get("_sqlv_notes") or {}
+    overrides = dict(_tcfg().get("sql_view_overrides") or {})
+    lmap = st.session_state.get("_export_loc_map") or {}
+    cfg = _tcfg()
+    st.markdown(f"#### SQL Views ({len(shipped)})")
+    st.caption("A SQL View's query runs on the target's warehouse. Each table it reads is pointed "
+               "at the target's catalog and schema by the mapping in the sidebar, and each "
+               "declared column is checked against the names the query returns there.")
+    for name in sorted(shipped):
+        v, src = shipped[name], source.get(name) or {}
+        src_sql, tgt_sql = src.get("sql_query") or "", v.get("sql_query") or ""
+        key = name.strip().lower()
+        has_override = bool((overrides.get(key) or "").strip())
+        note = notes.get(name) or {}
+        _, changes, unqualified = rewrite_locations(src_sql, lmap, cfg.get("db_map", {}),
+                                                    cfg.get("schema_map", {}))
+        before = {(c.get("name") or "").lower(): c for c in src.get("sql_view_columns") or []}
+        after = {(c.get("name") or "").lower(): c for c in v.get("sql_view_columns") or []}
+        dropped = [before[k].get("name") for k in before if k not in after]
+        recased = [f"{c.get('sql_output_column')} → {after[k].get('sql_output_column')}"
+                   for k, c in before.items() if k in after
+                   and c.get("sql_output_column") != after[k].get("sql_output_column")]
+        still = [d for d in dropped
+                 if names_output(tgt_sql, before[d.lower()].get("sql_output_column") or d)]
+        review = []
+        if not has_override:
+            review += [f"`{r}` names no catalog, so it reads from the target connection's default "
+                       "catalog. Check that's right, or give the view its own SQL below."
+                       for r in unqualified]
+        review += [f"`{n}` was dropped from the view but its query still uses it, so the query "
+                   "is unchanged there. Give the view its own SQL below." for n in still]
+        review += [f"Couldn't read `{e}`" for e in note.get("errors") or []]
+        _declared = {(c.get("sql_output_column") or "").lower(): c.get("sql_output_column")
+                     for c in v.get("sql_view_columns") or []}
+        review += [f"Query names `{c}`, which isn't on the target. Drop "
+                   f"`{_declared.get(o) or o}` in the missing columns below, or give the view its "
+                   "own SQL." for o, c in (note.get("missing") or {}).items()
+                   if not has_override and names_output(tgt_sql, o)]
+        if note.get("read") and note.get("errors"):
+            checked = ("Columns not checked against the target: the table(s) its query reads "
+                       "couldn't be read there (above). Validation still checks them.")
+        elif note.get("read") and (note.get("untraced") or not note.get("checked", True)):
+            _why = note.get("unchecked") or note.get("untraced") or []
+            checked = ("Columns not checked against the target: " + "; ".join(_why[:5])
+                       + (f"; and {len(_why) - 5} more" if len(_why) > 5 else "")
+                       + ". Validation still checks them.")
+        elif note.get("read"):
+            checked = "Columns checked against what the query returns on the target."
+        else:
+            checked = ("Columns not read from the target here (no target Databricks read is "
+                       "set up). Validation checks them.")
+        label = name + (" · own SQL for the target" if has_override
+                        else f" · {len(changes)} reference(s) rewritten" if changes else "")
+        label += " · ⚠ needs review" if review else ""
+        with st.expander(label, expanded=bool(review)):
+            if has_override:
+                st.info("Ships the team's own SQL for the target (below), not the rewritten "
+                        "source query.")
+            elif changes:
+                # Once per mapping: a self-join names the same table twice.
+                st.markdown("**Rewritten:** " + "; ".join(dict.fromkeys(
+                    f"`{c['from']}` → `{c['to']}`" for c in changes)))
+            else:
+                st.markdown("**Rewritten:** nothing (the mapping leaves its catalogs and "
+                            "schemas as they are).")
+            if recased:
+                st.markdown("**Recased:** " + ", ".join(f"`{r}`" for r in recased))
+            if dropped:
+                st.markdown("**Dropped:** " + ", ".join(f"`{d}`" for d in dropped))
+            for r in review:
+                st.warning(r)
+            st.caption(checked)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.caption("On the source")
+                st.code(src_sql, language="sql")
+            with c2:
+                st.caption("As it ships to the target")
+                st.code(tgt_sql, language="sql")
+            _k = f"sqlv_over::{team_name}::{key}"
+            new = st.text_area("SQL for the target (saved for this team and direction)",
+                               value=overrides.get(key) or tgt_sql, key=_k, height=140)
+            b1, b2 = st.columns(2)
+            if b1.button("Use this SQL for the target", key=f"{_k}::save",
+                         disabled=not new.strip() or (has_override and new == overrides.get(key))):
+                overrides[key] = new
+                teams[team_name] = save_for_direction(teams[team_name], _direction(), _LEGACY,
+                                                      {"sql_view_overrides": overrides})
+                save_teams(teams)
+                st.session_state._conn_dirty = True   # prepare the bundle again with it
+                st.rerun()
+            if has_override and b2.button("Go back to the rewritten source query",
+                                          key=f"{_k}::clear"):
+                overrides.pop(key, None)
+                teams[team_name] = save_for_direction(teams[team_name], _direction(), _LEGACY,
+                                                      {"sql_view_overrides": overrides})
+                save_teams(teams)
+                st.session_state.pop(_k, None)
+                st.session_state._conn_dirty = True
+                st.rerun()
+
+
+def _export_refused_md(errs) -> str:
+    """The objects the source refused to export, with ThoughtSpot's reason for each."""
+    return (f"**The source refused to export {len(errs)} object(s)**, so the tool can't read their "
+            "TML: not their `obj_id`, not what they are built on. They can't be promoted as they "
+            "are.\n" + "\n".join(f"- `{e['name']}`: {e['error']}" for e in errs)
+            + "\n\nLeave them out, or clear the reason on the source and check again.")
+
 
 def _make_client(prefix: str) -> TSClient:
     """Build a cluster client from TS_<prefix>_* env vars. Token wins over user/pass."""
@@ -1288,15 +1646,29 @@ def _prepare_bundle():
     # (Home / breadcrumb) does none of these, so the last stage is preserved.
     _objids_dirty = st.session_state.pop("_objids_dirty", False)
     _conn_dirty = st.session_state.pop("_conn_dirty", False)   # connection choices changed
+    # The promotion set this bundle was exported for. Select Assets can change it without
+    # changing the picks (Table handling, or a table ticked or unticked in the promotion set), and
+    # the old bundle then kept promoting the tables that were taken out, or left out the ones put
+    # back. Unknown (a bundle from before this was recorded) is not treated as changed.
+    _sel_sig = tuple(selected_ids)
+    _exp_sel = st.session_state.get("_export_sel")
+    _sel_changed = _exp_sel is not None and tuple(_exp_sel) != _sel_sig
     _need_export = ("transformed_items" not in st.session_state
                     or st.session_state.get("_export_fb_state") != _fb_state
-                    or _objids_dirty or _conn_dirty)
+                    or _objids_dirty or _conn_dirty or _sel_changed)
     if selected_ids and _need_export:
         # A new bundle hasn't been validated, whatever discarded the old one (a changed selection,
         # leaving Source Audit, a connection change). Several callers drop the bundle without
         # clearing its validation, so clear it here rather than trusting each of them to.
         for _k in ("validation_errors", "validation_ok",
-                   "discovered_findings", "discovered_meta", "accepted_warnings"):
+                   "discovered_findings", "discovered_meta", "accepted_warnings",
+                   "_last_validate"):
+            st.session_state.pop(_k, None)
+        # The drop counters describe the bundle. This export rebuilds it from the source and
+        # re-applies every drop still chosen, so they start again here: a column put back, or a
+        # one-off drop the rebuild doesn't repeat, no longer counts in "removed in total".
+        for _k in ("dropped_cascade_names", "dropped_cols_count", "dropped_vizs_count",
+                   "dropped_joins_count", "dropped_formula_names"):
             st.session_state.pop(_k, None)
         if "transformed_items" in st.session_state:
             for _k in ("pr_url", "import_phase",
@@ -1381,7 +1753,7 @@ def _prepare_bundle():
             # FAST PATH ONLY during export — a TML metadata read of tables already modeled on the
             # target, no warehouse round-trip. The authoritative CDW column read (via connection/
             # search) is OPT-IN on this page, because COLUMN introspection can be very slow or time
-            # out on some warehouses (the GSK 504) and must NEVER block the export.
+            # out on some warehouses (the connection-read 504) and must NEVER block the export.
             try:
                 column_case_map = target_client().table_column_cases(names)
             except Exception:
@@ -1412,9 +1784,68 @@ def _prepare_bundle():
                     st.write(f"   warehouse casing resolved for {_ok}/{len(_dbg)} table(s).")
                 except Exception as _e:
                     st.write(f"   ⚠ direct warehouse casing skipped: {str(_e)[:150]}")
+            # SQL Views: the names each view's query will return on the TARGET. The query is the
+            # one that ships (the team's own SQL for the target, else the source's with its
+            # catalog.schema rewritten), and its source tables are read the same direct way. The
+            # result is the view's entry in the warehouse map, so the missing-column and recasing
+            # checks cover its declared columns as they do a table's. Databricks only: the rules for
+            # which name comes back (as written, or the table's casing for a `*`) are Databricks'.
+            # A view whose names can't all be worked out gets no entry, and is left to validation.
+            _sqlv_over = {k.strip().lower(): v for k, v
+                          in (_tcfg().get("sql_view_overrides") or {}).items() if (v or "").strip()}
+            _sqlv_notes = {}
+            for it in items:
+                _v = _parse_edoc(it.get("edoc", "{}")).get("sql_view") or {}
+                if not _v.get("name"):
+                    continue
+                _vk = _v["name"].strip().lower()
+                _tsql = (_sqlv_over.get(_vk)
+                         or rewrite_locations(_v.get("sql_query") or "", _lmap, _dbm, _scm)[0])
+                _note = {"untraced": [], "missing": {}, "read": False, "errors": [],
+                         "checked": False, "unchecked": []}
+                if _dbx_host and _dbx_wh and _dbx_tok:
+                    if not _sqlv_notes:
+                        st.write("②c Reading what each SQL View's query returns on the target…")
+                    # One read per distinct table: a self-join names the same table twice, and
+                    # reading it twice only doubled the query and any error it raised.
+                    _by_fqn = {}
+                    for x in sql_sources(_tsql):
+                        if x["catalog"] and x["schema"]:
+                            _by_fqn.setdefault((x["catalog"].lower(), x["schema"].lower(),
+                                                x["table"].lower()), []).append(x)
+                    _dbg = []
+                    try:
+                        from services.databricks_direct import hive_column_cases
+                        _reads = hive_column_cases(
+                            _dbx_host, _dbx_wh, _dbx_tok,
+                            [{"name": f"{_vk}::{n}", "database": xs[0]["catalog"],
+                              "schema": xs[0]["schema"], "table": xs[0]["table"]}
+                             for n, xs in enumerate(_by_fqn.values())],
+                            opt_env("TS_PROXY"), debug=_dbg)
+                    except Exception as _e:
+                        _reads = {}
+                        _note["errors"].append(str(_e)[:200])
+                    _ix_cols = {x["index"]: _reads.get(f"{_vk}::{n}")
+                                for n, xs in enumerate(_by_fqn.values()) for x in xs}
+                    _note["errors"] = list(dict.fromkeys(
+                        _note["errors"] + [f"{d.get('fqn')}: {d.get('error') or d.get('state')}"
+                                           for d in _dbg if d.get("state") != "SUCCEEDED"]))
+                    _r = output_columns(_tsql, lambda ix: _ix_cols.get(ix))
+                    _note.update(untraced=_r["untraced"], missing=_r["missing"], read=True,
+                                 checked=_r["checked"], unchecked=_r["unchecked"])
+                    if _r["complete"]:
+                        # The names the query returns are known, so recasing can use them...
+                        column_case_map.setdefault(_vk, {}).update(_r["outputs"])
+                    if _r["checked"]:
+                        # ...but the view only counts as read from the warehouse when every table
+                        # its columns come from was read there. Otherwise a named column from an
+                        # unread table would pass the missing-column check unseen.
+                        _hive[_vk] = dict(_r["outputs"])
+                _sqlv_notes[_v["name"]] = _note
+            st.session_state._sqlv_notes = _sqlv_notes
             st.session_state._column_case_map = column_case_map
             # The TARGET warehouse is read HERE, at export (the direct hive read that actually works
-            # on GSK — the old connection/search "Verify" button 504'd on hive and was redundant with
+            # on the customer's cluster — the old connection/search "Verify" button 504'd on hive and was redundant with
             # this). So the missing-column check treats these as warehouse-verified with no extra
             # click. Empty when no target DBX creds → the check falls back to modeled columns.
             st.session_state._warehouse_col_map = _hive
@@ -1454,6 +1885,7 @@ def _prepare_bundle():
                 column_case_map=applied_case_map,
                 connection_map=_cmap,
                 location_map=_lmap,
+                sql_overrides=_sqlv_over,
             )
             # Prune any tables the user chose to drop out of the model (not-on-target excludes).
             prune = st.session_state.get("prune_tables", set())
@@ -1495,7 +1927,9 @@ def _prepare_bundle():
                     transformed_items, _rn = realign_column_types(transformed_items, realign_map)
             st.session_state.transformed_items = transformed_items
             st.session_state.warnings          = warnings
+            st.session_state.unpromotable_objects = unpromotable_objects(warnings)
             st.session_state._export_fb_state  = _fb_state   # what feedback choice this export reflects
+            st.session_state._export_sel       = _sel_sig    # and what promotion set
             st.session_state.pop("_fb_previews", None)   # recompute feedback preview vs the fresh export
             # A connection with no target to point at would fail on import. Only claim that when the
             # target's list was actually read; otherwise say the check couldn't run.
@@ -1550,36 +1984,7 @@ if step == 0:
                            else ""))
                 st.session_state.assets = source_client().search_by_tags(
                     team_tags, types=["LIVEBOARD", "ANSWER", "LOGICAL_TABLE"], authors=_authors)
-            for key in ("picks", "selected_ids", "selected_asset_ids", "dep_info",
-                        "_resolved_key", "excluded",
-                        "_promo_id2name", "_promo_present", "obj_id_status",
-                        "table_alignment", "transformed_items", "import_results", "recon_report",
-                        "_rs_rows",
-                        # A fresh fetch is a new promotion. Without these, Git Operations kept
-                        # showing the previous run's "Import complete." and no import button.
-                        "import_phase", "import_core_results", "import_leaf_files",
-                        "import_leaf_errors", "import_core_failed", "merge_failed",
-                        # The sidebar's connection rows come from these. Left behind, a fetch
-                        # that finds nothing (e.g. an AD group that doesn't exist) still showed
-                        # the previous run's source connection.
-                        "_export_conn_names", "_selected_conn_names", "_selected_conn_err",
-                        "_sel_tables", "_sel_target_err",
-                        "pre_import_index", "pre_import_index_err", "dropped_col_names", "dropped_cols_count",
-                        "_landed_col_map", "dropped_cascade_names",
-                        "dropped_vizs_count", "prune_summary",
-                        "_fb_previews", "feedback_mode", "ack_replace", "fb_replace_report",
-                        "_include_feedback", "_export_fb_state",
-                        # source-CDW validation state (Increments 2 & 3) — reset for new content
-                        "recase_approved", "_recase_applied_set", "_recase_events",
-                        "_source_col_map", "_source_type_map", "src_drop_selected",
-                        "src_type_drop_selected", "src_type_realign_selected", "_src_realign_to",
-                        "realign_types", "_source_audit_dirty", "skip_selected", "skip_expanded",
-                        "_skip_gen", "wh_drop_selected",
-                        "tm_drop_selected", "tm_realign_selected", "_tm_realign_to",
-                        "_tm_target_full", "_tm_source_full", "_target_modeled_map",
-                        "_source_case_durable", "_source_read_errors", "_source_type_errors",
-                        "recase_target_approved", "tc_recase_selected", "tc_drop_selected",
-                        "_tc_case_to", "skip_columns", "prune_tables"):
+            for key in ("picks", "selected_ids", "selected_asset_ids") + _PROMOTION_STATE:
                 st.session_state.pop(key, None)
             _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
         if _had_conns:
@@ -1689,6 +2094,13 @@ if step == 0:
         # re-calls when the picks actually change (not on every filter/sort rerun).
         sel_key = tuple(sorted(picks))
         if picks and st.session_state.get("_resolved_key") != sel_key:
+            # A different selection is a different promotion: drop what the last one left (its
+            # source read, drops, import, shares) and start again from the team's remembered
+            # choices, as a fresh fetch does. Reload straight away, in this same run, or the
+            # emptied choices would be saved over the team's.
+            for _k in _PROMOTION_STATE:
+                st.session_state.pop(_k, None)
+            _load_team_choices(choices_key(team_name, _direction(), _LEGACY))
             with st.spinner("Resolving dependencies (models + tables)…"):
                 dep = source_client().resolve_promotion(leaf_picks, model_picks, table_picks)
             id2name = dict(name_by_id)
@@ -1696,6 +2108,8 @@ if step == 0:
                 id2name[i] = nm
             for nm, i in dep["table_map"].items():
                 id2name[i] = nm
+            for i, nm in (dep.get("names_by_id") or {}).items():
+                id2name.setdefault(i, nm)   # names can repeat; ids from the walk are exact
             # Target presence by name (cross-cluster names are preserved) — guards exclusion.
             mt_names = sorted({id2name.get(i, "") for i in dep["model_ids"] + dep["table_ids"]
                                if id2name.get(i)})
@@ -1978,6 +2392,7 @@ if step == 0:
                 _bump_editor("promoset")
             _psel = st.session_state.setdefault("promo_selected", set(_promo_ids))
 
+            _sqlv = set(dep.get("sql_views") or [])
             _rows_ps = []
             for _kind, _ids in (("model", dep["model_ids"]), ("table", dep["table_ids"])):
                 for i in _ids:
@@ -1996,7 +2411,7 @@ if step == 0:
                     _rows_ps.append({
                         "#": len(_rows_ps) + 1,
                         "Object": nm,
-                        "Kind": _kind,
+                        "Kind": "SQL view" if i in _sqlv else _kind,
                         "On target": ("⚪ unknown" if present_err
                                       else "🟢 yes" if on_tgt else "🔴 no"),
                         "Promote?": i in _psel,
@@ -2122,6 +2537,12 @@ if step == 0:
             included = [i for i in order if i not in excluded]
             st.session_state.selected_ids = included
 
+            if dep.get("export_errors"):
+                st.error(_export_refused_md(dep["export_errors"]))
+            _sqlv_in = [id2name.get(i, i) for i in dep["table_ids"]
+                        if i in _sqlv and i not in excluded]
+            if _sqlv_in:
+                st.info(_sql_views_md(_sqlv_in))
             missing = dep["missing_models"] + dep["missing_tables"]
             if missing:
                 st.warning("Unresolved on the source cluster: "
@@ -2140,8 +2561,12 @@ if step == 0:
         else:
             st.session_state.selected_ids = []
 
-    can_next = bool(st.session_state.get("selected_ids")) and not unsafe
-    if unsafe:
+    _refused = (st.session_state.get("dep_info") or {}).get("export_errors") \
+        if st.session_state.get("selected_ids") else None
+    can_next = (bool(st.session_state.get("selected_ids")) and not unsafe and not _refused)
+    if _refused:
+        hint = "The source refused to export some objects (named above)."
+    elif unsafe:
         hint = ("Some excluded objects are missing on the target — re-include them, "
                 "acknowledge the drop, or add them to the target first.")
     elif not st.session_state.get("selected_ids"):
@@ -2178,6 +2603,13 @@ elif step == 1:
             with st.spinner("Exporting TML from the source cluster…"):
                 raw   = source_client().export_tml(selected_ids)
                 items = raw if isinstance(raw, list) else raw.get("object", [])
+                # An object the source refused to export has no TML, so it has no obj_id to read
+                # and setting one changes nothing here. Listed apart with ThoughtSpot's reason;
+                # it used to show as "missing obj_id", and Apply never made it go away.
+                st.session_state.objid_export_errors = export_failures(items)
+                _refused_ids = {e["id"] for e in st.session_state.objid_export_errors}
+                items = [it for it in items
+                         if (it.get("info") or {}).get("id") not in _refused_ids]
 
                 # Part A: object-level obj_ids
                 status_rows = []
@@ -2202,19 +2634,28 @@ elif step == 1:
                 # table-reference does not carry one). Auto obj_ids (Name-<guid>) never match
                 # cross-cluster, so this catches auto-vs-auto too, not just missing.
                 dev_table_refs = {}   # {table_name: obj_id}
-                dev_model_refs = {}   # {model_name: obj_id}
+                dev_model_refs = {}   # {model_or_view_name: obj_id}
+                dev_view_names = set()   # which of those are views (listed as "view")
+                dev_sqlv_names = set()   # which tables are SQL Views (listed as "SQL view")
                 dev_leaf_refs  = {}   # {leaf_name: (kind, obj_id)}  kind in liveboard|answer
                 for item in items:
                     doc = _parse_edoc(item.get("edoc", "{}"))
-                    if "table" in doc:
-                        tname = doc["table"].get("name")
-                        if tname:
-                            dev_table_refs[tname] = doc.get("obj_id", "")
-                    for mk in ("model", "worksheet"):
+                    # A SQL View is a LOGICAL_TABLE on the target too: aligned like a table.
+                    for tk in ("table", "sql_view"):
+                        if tk in doc:
+                            tname = doc[tk].get("name")
+                            if tname:
+                                dev_table_refs[tname] = doc.get("obj_id", "")
+                                if tk == "sql_view":
+                                    dev_sqlv_names.add(tname)
+                    # A view is matched on the target like a model: by name, as a LOGICAL_TABLE.
+                    for mk in ("model", "worksheet", "view"):
                         if mk in doc:
                             mname = doc[mk].get("name")
                             if mname:
                                 dev_model_refs[mname] = doc.get("obj_id", "")
+                                if mk == "view":
+                                    dev_view_names.add(mname)
                     for lk in ("liveboard", "answer"):
                         if lk in doc:
                             lname = doc[lk].get("name")
@@ -2259,7 +2700,10 @@ elif step == 1:
                 table_rows = []
                 for kind, refs in (("table", dev_table_refs), ("model", dev_model_refs)):
                     for oname, dev_oid in refs.items():
-                        table_rows.append(_row(oname, kind, dev_oid, prod_by_name.get(oname)))
+                        k = ("view" if kind == "model" and oname in dev_view_names
+                             else "SQL view" if kind == "table" and oname in dev_sqlv_names
+                             else kind)
+                        table_rows.append(_row(oname, k, dev_oid, prod_by_name.get(oname)))
                 for lname, (lk, dev_oid) in dev_leaf_refs.items():
                     table_rows.append(_row(lname, lk, dev_oid, prod_leaf.get(lname)))
 
@@ -2281,9 +2725,15 @@ elif step == 1:
     import pandas as pd
 
     status = st.session_state.get("obj_id_status", [])
+    _objid_refused = (st.session_state.get("objid_export_errors") or []) \
+        if "obj_id_status" in st.session_state else []
+    if _objid_refused:
+        st.error(_export_refused_md(_objid_refused))
     if status:
         st.markdown("#### Selected objects")
         missing_objs = [r for r in status if not r["ok"]]
+        if st.session_state.get("_objid_fallback_note"):
+            st.info(st.session_state.pop("_objid_fallback_note"))
         if not missing_objs:
             st.success("All selected objects have `obj_id` set.")
         else:
@@ -2316,14 +2766,26 @@ elif step == 1:
                 guid   = (item.get("info") or {}).get("id")
                 cur    = _parse_edoc(item.get("edoc", "{}")).get("obj_id", "") or ""
                 if new_id and guid and new_id != cur:
-                    mappings.append({"identifier": guid, "new_obj_id": new_id})
+                    m = {"identifier": guid, "new_obj_id": new_id}
+                    # Our own suggestion is the name, which can't be used when another object
+                    # shares that name: fall back to name + short GUID, the platform's own style.
+                    if not cur and new_id == _name_slug(row.object):
+                        m["fallback_obj_id"] = f"{new_id}-{guid[:8]}"
+                        m["name"] = str(row.object)
+                    mappings.append(m)
             if not mappings:
                 st.info("No obj_id changes to apply.")
             else:
                 try:
                     with st.spinner(f"Setting obj_id on {len(mappings)} source object(s)…"):
-                        source_client().update_obj_ids(mappings)
+                        _sc = source_client()
+                        _sc.update_obj_ids(mappings)
                     st.success(f"obj_id set on {len(mappings)} source object(s).")
+                    _fb = getattr(_sc, "obj_id_fallbacks", [])
+                    if _fb:
+                        st.session_state._objid_fallback_note = (
+                            f"{len(_fb)} name(s) are shared with another object, so these got the "
+                            "name plus a short ID: " + ", ".join(f"`{b}`" for _, b in _fb))
                     st.session_state._objids_dirty = True   # export is now stale -> Git Ops re-exports
                     for _k in ("obj_id_status", "_raw_items", "table_alignment", "prod_by_name",
                                "prod_leaf", "dev_table_refs", "dev_model_refs", "dev_leaf_refs"):
@@ -2337,7 +2799,7 @@ elif step == 1:
     table_rows = st.session_state.get("table_alignment", [])
     if table_rows:
         st.divider()
-        st.markdown("#### obj_id alignment — tables, models, liveboards & answers (source → target)")
+        st.markdown("#### obj_id alignment — tables, SQL views, models, views, liveboards & answers (source → target)")
         misaligned  = [r for r in table_rows if r["state"] == "mismatch"]
         will_create = [r for r in table_rows if r["state"] == "create"]
         if misaligned:
@@ -2367,9 +2829,9 @@ elif step == 1:
                 to_fix, not_found = [], []
                 for r in misaligned:
                     oname, kind = r["object"], r["kind"]
-                    if kind == "table":
+                    if kind in ("table", "SQL view"):
                         dev_oid, prod_obj = dev_table_refs.get(oname, ""), prod_by_name.get(oname)
-                    elif kind == "model":
+                    elif kind in ("model", "view"):
                         dev_oid, prod_obj = dev_model_refs.get(oname, ""), prod_by_name.get(oname)
                     else:   # liveboard | answer
                         dev_oid  = (dev_leaf_refs.get(oname) or ("", ""))[1]
@@ -2411,8 +2873,11 @@ elif step == 1:
     all_ok = (
         bool(status) and not [r for r in status if not r["ok"]]
         and not [r for r in table_rows if r["state"] == "mismatch"]
+        and not _objid_refused
     )
-    if not status:
+    if _objid_refused:
+        nav_hint = "The source refused to export some objects (named above)."
+    elif not status:
         nav_hint = "Resolve obj_id setup for the selected assets first."
     elif [r for r in status if not r["ok"]]:
         nav_hint = "Some objects still need an obj_id assigned before you can continue."
@@ -2477,20 +2942,81 @@ elif step == 2:
             # updated bundle, so the resolved rows drop off while the section stays visible (no
             # collapse back to the "Read source warehouse" button).
 
+        # ── SQL Views: run each view's own query on the source, unchanged ──
+        _src_sqlv = {}
+        for _it in st.session_state.get("_source_raw_items") or []:
+            _v = _parse_edoc(_it.get("edoc", "{}")).get("sql_view") or {}
+            if _v.get("name"):
+                _src_sqlv[_v["name"]] = _it
+        if _src_sqlv:
+            _vh, _vb = st.columns([3, 2])
+            with _vh:
+                st.markdown("**SQL Views on the source**")
+                st.caption("ThoughtSpot runs each view's query, unchanged, on the source warehouse "
+                           "through the view's own connection. A view that fails here would fail "
+                           "on the target too, so fix it on the source first. Nothing is changed.")
+            with _vb:
+                if st.button(f"Check {len(_src_sqlv)} SQL View(s) on the source",
+                             key="sqlv_src_check"):
+                    with st.spinner("Running each SQL View's query on the source… a cold "
+                                    "warehouse can take a minute or two."):
+                        try:
+                            _res = source_client().import_tml(
+                                [it["edoc"] for it in _src_sqlv.values()], policy="VALIDATE_ONLY")
+                            st.session_state._sqlv_src_check = {
+                                r.get("name") or "?": (r.get("status") or "?",
+                                                       _humanize(r.get("error") or ""))
+                                for r in _res}
+                        except Exception as _e:
+                            st.session_state._sqlv_src_check = {
+                                "(the check itself)": ("ERROR", friendly_error(str(_e))[2])}
+            _chk = {k: v for k, v in (st.session_state.get("_sqlv_src_check") or {}).items()
+                    if k in _src_sqlv or k.startswith("(")}
+            if _chk:
+                _bad = {k: v for k, v in _chk.items() if v[0] != "OK"}
+                if _bad:
+                    st.error(f"{len(_bad)} of {len(_chk)} SQL View(s) fail on the source:")
+                else:
+                    st.success(f"All {len(_chk)} SQL View(s) run on the source.")
+                st.dataframe(pd.DataFrame([{"SQL View": k, "Result": v[0], "Error": v[1]}
+                                           for k, v in sorted(_chk.items())]),
+                             hide_index=True, use_container_width=True)
+            st.divider()
+
         # ── Read the SOURCE warehouse (columns, casing, types) in one pass ──
+        # This read covers the promotion's own tables. When its only tables are SQL Views there is
+        # nothing for it to read (their queries are checked on the source just above), and an
+        # empty read must not be reported as a failure.
+        _views_only = (not _source_table_coords()
+                       and bool(_sql_view_docs(st.session_state.get("_source_raw_items") or [])))
         _sh, _sb = st.columns([3, 2])
         with _sh:
             st.markdown("**Source warehouse audit**")
-            if st.session_state.get("_source_col_map"):
-                st.caption(f"✅ Read {len(st.session_state['_source_col_map'])} source table(s). "
-                           "Absent columns and type drift are flagged below — nothing changes until "
-                           "you approve and apply. Casing is handled by the recasing panel below.")
+            if _views_only:
+                st.caption("Nothing to read here: this promotion's only tables are SQL Views, and "
+                           "their queries are checked on the source above.")
+            elif st.session_state.get("_source_col_map"):
+                # Counted against THIS promotion's tables, not the read as it was taken: Select
+                # Assets can change the promotion set after a read, and the bare count then
+                # described a different set of tables.
+                _promo_t = set(_source_table_coords())
+                _read_t = {str(t).strip().lower() for t in st.session_state["_source_col_map"]}
+                _n_here = len(_promo_t & _read_t) if _promo_t else len(_read_t)
+                _unread = len(_promo_t - _read_t) if _promo_t else 0
+                st.caption(f"✅ Read {_n_here}"
+                           + (f" of this promotion's {len(_promo_t)}" if _promo_t else "")
+                           + " source table(s)."
+                           + (f" Not in the last read: {_unread} table(s). Read again to check them."
+                              if _unread and not _source_read_problems() else "")
+                           + " Absent columns and type drift are flagged below — nothing changes "
+                           "until you approve and apply. Casing is handled by the recasing panel "
+                           "below.")
             else:
                 st.caption("Read the **source** warehouse to check the promoted TML against it: "
                            "columns the source no longer has, type drift, and casing. Everything is "
                            "flagged for approval — nothing changes automatically.")
         with _sb:
-            if st.button("🔌 Read source warehouse", disabled=not transformed_items,
+            if st.button("🔌 Read source warehouse", disabled=not transformed_items or _views_only,
                          help="Reads the source warehouse (source DBX creds, falling back to target "
                               "for now) and diffs the promotion: absent columns, casing, types."):
                 with st.status("Reading the source warehouse (columns, casing, types)… a cold "
@@ -2507,12 +3033,17 @@ elif step == 2:
                 st.session_state._source_type_map = _stm
                 # The casing approvals below are re-applied on every re-export, so keep the casing
                 # they were approved against even after the working map is cleared.
-                st.session_state._source_case_durable = _sm
+                # Merged, not replaced: the durable map also holds the team's remembered recasings
+                # for tables this promotion doesn't include.
+                st.session_state._source_case_durable = {
+                    **(st.session_state.get("_source_case_durable") or {}), **_sm}
                 st.rerun()
 
         _src_ran = "_source_col_map" in st.session_state    # a read has happened this session
         _src_map = st.session_state.get("_source_col_map") or {}
-        if not _src_map:
+        if _views_only:
+            pass
+        elif not _src_map:
             if not _src_ran:
                 st.caption("The source read hasn't run yet — click **Read source warehouse** to surface "
                            "columns the source no longer has, type drift, and casing that needs recasing.")
@@ -2857,9 +3388,20 @@ elif step == 3:
         st.info("Nothing to promote.")
     else:
         warnings = st.session_state.get("warnings", [])
-        if warnings:
-            st.warning(f"{len(warnings)} transform warning(s): "
-                       + "; ".join(f"{w['object']}: {w['issue']}" for w in warnings))
+        _unprom = st.session_state.get("unpromotable_objects") or []
+        if _unprom:
+            st.error(f"{len(_unprom)} selected object(s) are of a kind this tool can't promote, so "
+                     "they are left out of validation and import: "
+                     + ", ".join(f"**{n}**" for n in _unprom)
+                     + ". Validation can't pass while they are selected. Leave them out on "
+                     "Select Assets to promote the rest.")
+        # A SQL View's notes are shown with its query, in the SQL Views panel below.
+        _other_w = [w for w in warnings if w.get("object") not in _unprom
+                    and not str(w.get("issue", "")).startswith(SQL_UNQUALIFIED)]
+        if _other_w:
+            st.warning(f"{len(_other_w)} transform warning(s): "
+                       + "; ".join(f"{w['object']}: {w['issue']}" for w in _other_w))
+        _render_sql_views(transformed_items)
         ps = st.session_state.get("prune_summary")
         if ps and ps.get("tables"):
             st.info(f"Pruned {ps['tables']} table(s) out of the model — dropped "
@@ -2873,13 +3415,22 @@ elif step == 3:
 
         # The TARGET warehouse is read automatically at export (the direct hive read above), and the
         # discovery step validates against the target as well, so there is no separate "verify against
-        # the target warehouse" button anymore — it used the connection/search path that 504s on GSK
+        # the target warehouse" button anymore — it used the connection/search path that 504s on the customer's cluster
         # and only duplicated what already happens. The one explicit warehouse action left is the
         # SOURCE check further down, which is the only warehouse we cannot see any other way.
         if st.session_state.get("_warehouse_col_map"):
-            st.caption(f"✅ Target warehouse columns read at export for "
-                       f"{len(st.session_state['_warehouse_col_map'])} table(s) — missing-column "
-                       "checks below are warehouse-verified.")
+            # A SQL View is in the map only when every table its query reads was read on the
+            # target, so count the two apart: "4 table(s)" for four views whose reads all failed
+            # read as if four tables had been checked.
+            _wmap = st.session_state["_warehouse_col_map"]
+            _vkeys = {str(k).strip().lower() for k in (st.session_state.get("_sqlv_notes") or {})}
+            _nv = sum(1 for k in _wmap if str(k).strip().lower() in _vkeys)
+            _nt = len(_wmap) - _nv
+            st.caption("✅ Target warehouse columns read at export for "
+                       + " and ".join(p for p in (
+                           f"{_nt} table(s)" if _nt else "",
+                           f"{_nv} SQL view(s)" if _nv else "") if p)
+                       + " — missing-column checks below are warehouse-verified for these.")
 
         # Table shape at a glance: how many columns the promotion CARRIES vs how many the target's
         # MODEL currently has (the logical table on test). This is the "what changes in the model"
@@ -2941,7 +3492,9 @@ elif step == 3:
             # headers: left-aligned natively (a button label is centred and resists restyling) and
             # its own key holds the open/closed state across the reruns that ticking causes, so it
             # never snaps shut mid-selection the way an expander's `expanded` argument does.
-            _left = sorted(st.session_state.get("skip_columns") or set())
+            # Only this promotion's tables: a remembered drop on a table it doesn't include
+            # changes nothing here, so there is nothing to put back.
+            _left = sorted(_on_promotion_tables(st.session_state.get("skip_columns")))
             _sec_hdr = (f"**Skip specific columns**  ·  {len(_tbl_cols)} table(s)"
                         + (f"  ·  {len(_left)} left out" if _left else "")
                         + (f"  ·  {len(_skip_sel)} ticked" if _skip_sel else ""))
@@ -2953,6 +3506,8 @@ elif step == 3:
             # only way to bring one back was to forget every remembered choice at once.
             if _left:
                 st.markdown(f"**Left out of this promotion:** {len(_left)} column(s)")
+                st.caption("Putting a column back brings it back for the whole team: every model "
+                           "this team promotes on that table gets it again.")
                 for _lk in _left:
                     _lc1, _lc2 = st.columns([4, 1])
                     _lc1.markdown(f"`{_lk.replace('::', '.')}`")
@@ -3073,7 +3628,7 @@ elif step == 3:
             work = [dict(it) for it in items]
             seen, passes, clean, reason = {}, 0, False, "no_progress"
             # ThoughtSpot reports ONE missing column per table per validation, so a table missing
-            # four columns costs four rounds (GSK RespBio 2026-11-06: five passes, where September
+            # four columns costs four rounds (customer run 2026-11-06: five passes, where September
             # runs that dropped the same columns first took one). The target warehouse read at
             # export already knows every missing column, so hide all of those on the copy before
             # the first pass. Warehouse-verified only: a guess from the modeled columns could hide
@@ -3152,7 +3707,7 @@ elif step == 3:
                         # ADD the per-file attributions; do not replace. An error that does not
                         # reproduce when files are validated one at a time — a cross-object
                         # permission failure, say — has no per-file counterpart, and replacing the
-                        # list dropped it off the screen entirely. GSK 2026-09-15: the real blocker
+                        # list dropped it off the screen entirely. Customer run 2026-09-15: the real blocker
                         # (AUTHORIZATION_FAILURE on a target logical table) vanished this way,
                         # leaving only two harmless warnings and a count of "2 issues".
                         _ik = {finding_key(x) for x in _itemized}
@@ -3244,8 +3799,17 @@ elif step == 3:
                 d = _e if isinstance(_e, dict) else _parse_edoc(_e)
                 if "table" in d:
                     tables.append(it)
-                elif "model" in d or "worksheet" in d:
+                elif "model" in d or "worksheet" in d or "view" in d:
                     models.append(it)
+            # Models and views in the order they import (each after what it sits on).
+            _pos = {p: k for k, p in enumerate(items_to_files(models))}
+            models.sort(key=lambda it: _pos.get(next(iter(items_to_files([it])), ""), 0))
+
+            def _sits_on(it):
+                d = _parse_edoc(it.get("edoc", "{}"))
+                node = d.get("model") or d.get("worksheet") or d.get("view") or {}
+                return {t.get("name") for k in ("tables", "model_tables")
+                        for t in node.get(k, []) or [] if isinstance(t, dict)}
 
             def _strings(items_):
                 f = items_to_files(items_)
@@ -3268,18 +3832,30 @@ elif step == 3:
                     failures.append({"name": nm, "type": "table", "error": f"request failed: {e}"})
             # Only isolate models once tables are clean, so a table fault isn't misattributed.
             if not failures:
+                passed = {}   # name -> item, models/views that validated on their own
                 for it in models:
                     i += 1
                     nm = it.get("info", {}).get("name", "?")
                     _tick(f"{i}/{total}: model `{nm}`…")
+                    # A model on a view (or a view on a model) needs that object in the batch
+                    # too, or it fails as "Tables do not exist" when the target lacks it yet.
+                    _under, _todo = [], list(_sits_on(it))
+                    while _todo:   # and what THAT sits on, all the way down
+                        _n = _todo.pop()
+                        if _n in passed and passed[_n] not in _under:
+                            _under.insert(0, passed[_n])
+                            _todo += list(_sits_on(passed[_n]))
                     try:
-                        res = target_client().import_tml(all_table_strings + _strings([it]),
+                        res = target_client().import_tml(all_table_strings + _strings(_under)
+                                                         + _strings([it]),
                                                          policy="VALIDATE_ONLY")
                         bad = [r for r in res if is_blocking_result(r)]
                         if bad:
                             failures.append({"name": nm, "type": "model",
                                              "status": bad[0].get("status") or "ERROR",
                                              "error": (bad[0].get("error") or "")})
+                        else:
+                            passed[nm] = it
                     except Exception as e:
                         failures.append({"name": nm, "type": "model", "error": f"request failed: {e}"})
             return failures
@@ -3315,6 +3891,10 @@ elif step == 3:
             if _found:
                 if not st.session_state.get("validation_errors"):
                     st.session_state.validation_errors = [{"name": "(probe)", "status": "ERROR", "error": ""}]
+            elif _reason == "request_failed":
+                # Nothing found because nothing was asked: not a pass. Next stays locked too.
+                st.session_state.validation_errors = []
+                st.session_state.pop("validation_ok", None)
             else:
                 st.session_state.validation_errors = []   # clean -> Stage-2 hidden, "passed" shows
                 st.session_state.validation_ok = ["(discovered clean)"]
@@ -3636,6 +4216,8 @@ elif step == 3:
             dangling     = [f for f in findings if f["kind"] == "dangling_ref"]
             drop_table_find = [f for f in findings if f["kind"] == "drop_table"]
             join_unres   = [f for f in findings if f["kind"] == "join_unresolved"]
+            sqlv_cols    = [f for f in findings if f["kind"] == "sql_view_columns_not_returned"]
+            sqlv_fail    = [f for f in findings if f["kind"] == "sql_view_query_failed"]
             model_col_bad = [f for f in findings if f["kind"] == "model_column_unresolved"]
             formula_bad  = [f for f in findings if f["kind"] == "formula_broken_ref"]
             # Static check, not only the platform's complaint: a model table whose last surfaced
@@ -3655,6 +4237,7 @@ elif step == 3:
                 "invalid_formula_ids", "dangling_ref", "drop_table", "join_unresolved",
                 "model_column_unresolved", "formula_broken_ref", "model_table_no_columns",
                 "invalid_column_property", "target_permission_denied",
+                "sql_view_columns_not_returned", "sql_view_query_failed",
             }
             other        = [f for f in findings if f["kind"] not in _handled_kinds]
 
@@ -4114,7 +4697,7 @@ elif step == 3:
                 # whatever has been dropped so far this run. (_scan_names lives in the Git
                 # Operations block and is not in scope here; using it was a NameError.)
                 _blk_scan_names = scan_names_for_drops(
-                    st.session_state.get("dropped_col_names") or set(),
+                    _drops_here(),
                     (st.session_state.get("dropped_cascade_names") or set())
                     | {c for c in _col_deps if c})
                 if _blk_names:
@@ -4159,7 +4742,7 @@ elif step == 3:
                     # ONLY what is actually in this bundle. _promo_id2name starts life as
                     # name_by_id, which is EVERY asset listed from the source, so unioning it in
                     # marked any object that merely exists on the source as "being promoted".
-                    # GSK 2026-10-08: the bundle was one model plus 30 tables, the blocker was a
+                    # Customer run 2026-10-08: the bundle was one model plus 30 tables, the blocker was a
                     # DIFFERENT model the operator owns, and the panel told him there was nothing
                     # to do about it. It was never in the promotion, so nothing rewrote it, and he
                     # was left with no way to act on the only thing standing in his way.
@@ -4204,7 +4787,7 @@ elif step == 3:
                                 _bmodels = {(d.get("model") or d.get("worksheet") or {}).get("name")
                                             for d in _bdocs}
                                 _gone = {str(x).split("::")[-1].strip().lower() for x in
-                                         (st.session_state.get("dropped_col_names") or set())}
+                                         _drops_here()}
                                 for _col in sorted(_col_deps, key=str.lower):
                                     _jm = match_join_names([n for n in _col_deps[_col] if n in _jcand],
                                                            _jdocs, column=_col)
@@ -4219,8 +4802,16 @@ elif step == 3:
                                                    for x in _g["joins"]):
                                                 _g["joins"].append(_j)
                                     for _m, _g in _by_model.items():
+                                        # Only the joins between the tables the blocked joins
+                                        # connect: the same column name on another table (the
+                                        # fact's own Week_ID, say) is a different column.
+                                        _pairs = {frozenset({(x.get("from_table") or "").lower(),
+                                                             (x.get("with_table") or "").lower()})
+                                                  for x in _g["joins"]}
                                         _promoted = (None if _m not in _bmodels else bool(joins_using(
-                                            [j for d in _bdocs for j in model_joins(d) if j["model"] == _m],
+                                            [j for d in _bdocs for j in model_joins(d) if j["model"] == _m
+                                             and frozenset({(j.get("from_table") or "").lower(),
+                                                            (j.get("with_table") or "").lower()}) in _pairs],
                                             _col)))
                                         _join_groups.append(describe_join_block(
                                             _col, _m, _g["names"], _g["joins"], _promoted,
@@ -4242,7 +4833,7 @@ elif step == 3:
                             # matched on `table::COL` and not on a bare name that happens to exist
                             # on another table too.
                             _qual = {str(x) for x in
-                                     ((st.session_state.get("dropped_col_names") or set())
+                                     (_drops_here()
                                       | (st.session_state.get("dropped_cascade_names") or set()))
                                      if "::" in str(x)}
                             # On a first dry run a blocked column is only found missing, not
@@ -4293,8 +4884,8 @@ elif step == 3:
                                        and not _jgroups)
                         # The rewrite only happens if the promoted version itself imports. When it
                         # has its own error in the same validation, the target keeps its current
-                        # copy and that copy is what blocks (GSK 2026-11-06: a 14547 on Source Of
-                        # Business kept it blocking, while this said there was nothing to clear).
+                        # copy and that copy is what blocks (customer run 2026-11-06: a 14547 on the Bookings
+                        # Model kept it blocking, while this said there was nothing to clear).
                         _own_err = [f for f in findings if f["kind"] != "drop_blocked_by_dependents"]
                         _msg = ("ThoughtSpot also lists "
                                 + ", ".join(f"**{n}**" for n in _inpromo)
@@ -4359,7 +4950,7 @@ elif step == 3:
                             else:
                                 st.markdown(
                                     f"<div style='margin-left:2.2rem;opacity:.75;"
-                                    f"font-size:.9em'>↳ {_ln['text']}</div>",
+                                    f"font-size:.9em'>↳ {_plan_line_html(_ln['text'])}</div>",
                                     unsafe_allow_html=True)
                         if st.button("Re-read the target", key="casc_reread",
                                      help="Walk the target again. The list above is a snapshot "
@@ -4490,7 +5081,7 @@ elif step == 3:
                 # by dropping keeps reappearing one re-validate at a time.
                 _already_gone = st.session_state.get("dropped_col_names", set())
                 # Every reason a reported mismatch does NOT become a row, so the table can never
-                # sit there empty next to a red type error with nothing to click (the GSK demo).
+                # sit there empty next to a red type error with nothing to click (the customer demo).
                 _rows, _void_rows, _quiet_agree, _quiet_gone = [], [], [], []
                 for f in sorted(type_mismatch, key=lambda x: ((x.get("object") or "").lower(),
                                                               (x.get("column") or "").lower())):
@@ -4821,7 +5412,7 @@ elif step == 3:
             # ── whole tables to prune: emptied (0 columns) or disconnected (join key dropped) ──
             # Found on validation's throwaway copy, which drops every column it can. Ticked only
             # when the drops ticked on this page right now really empty the table or cut it off
-            # from a model it is joined in on the source (GSK decision D7, 2026-11-26), so a
+            # from a model it is joined in on the source (customer decision D7, 2026-11-26), so a
             # table that stays connected, say because a column is realigned instead, is never
             # dropped by default.
             # Validation's copy sets a missing column aside before it validates and prunes what
@@ -4846,9 +5437,14 @@ elif step == 3:
                 for f in sorted(drop_table_find, key=lambda x: x.get("table", "")):
                     _tn = f.get("table", "?")
                     _rz = "empty — 0 columns left" if f.get("reason") == "empty" else "disconnected — join key dropped"
+                    _what = "table"
+                    if f.get("alias_of"):
+                        _what = "alias"
+                        _rz = (f"disconnected — join key dropped; `{f['alias_of']}` stays through "
+                               "its other alias(es)")
                     _sure = _tn.strip().lower() in _really
                     # The key carries the verdict, so the default follows when the drops change.
-                    if st.checkbox(f"Drop table  `{_tn}`  ·  _{_rz}_", value=_sure,
+                    if st.checkbox(f"Drop {_what}  `{_tn}`  ·  _{_rz}_", value=_sure,
                                    key=f"droptbl_{_tn}_{int(_sure)}"):
                         tbl_drop.add(_tn)
                     if not _sure:
@@ -4869,6 +5465,47 @@ elif step == 3:
                     st.markdown("Affected join(s) on: " + ", ".join(f"`{t}`" for t in _jt))
                 else:
                     st.caption("(ThoughtSpot didn't name the table — apply the drops and re-validate.)")
+
+            # ── SQL Views: what ThoughtSpot said about a view's query on the target ──
+            if sqlv_cols or sqlv_fail:
+                st.markdown("#### SQL View queries on the target")
+                _views = _sql_view_docs(st.session_state.get("transformed_items", []))
+
+                def _owner(f):
+                    # The validate header often says "unknown": name the view whose query the
+                    # error quotes, else the one whose declared columns these are, when exactly
+                    # one view has them all.
+                    if f.get("object") and f["object"] != "unknown":
+                        return f["object"]
+                    _by_sql = sql_view_for_failure(
+                        f.get("error", ""), {n: v.get("sql_query") for n, v in _views.items()})
+                    if _by_sql:
+                        return _by_sql
+                    cols = set(f.get("columns") or [])
+                    hits = [n for n, v in _views.items() if cols and cols <= {
+                        c.get("sql_output_column") for c in v.get("sql_view_columns") or []}]
+                    return hits[0] if len(hits) == 1 else (
+                        next(iter(_views)) if len(_views) == 1 else "a SQL View")
+                for _f in sqlv_cols:
+                    st.markdown(f"**{_owner(_f)}** declares "
+                                + ", ".join(f"`{c}`" for c in _f.get("columns") or [])
+                                + " but its query doesn't return them by that name on the target.")
+                if sqlv_cols:
+                    st.caption("Usually the casing (a `*` returns the target table's casing) or a "
+                               "column the target lacks: the recasing and missing-column rows above "
+                               "resolve it once ticked and applied. If neither lists it, give the view "
+                               "its own SQL for the target in the SQL Views panel at the top.")
+                for _f in sqlv_fail:
+                    st.markdown(f"**{_owner(_f)}**: its query failed on the target.")
+                    try:   # wrap_lines needs Streamlit 1.39+; requirements allow older
+                        st.code(sql_failure_reason(_f.get("error", "")), language=None,
+                                wrap_lines=True)
+                    except TypeError:
+                        st.code(sql_failure_reason(_f.get("error", "")), language=None)
+                if sqlv_fail:
+                    st.caption("Compare the query as it ships in the SQL Views panel at the top. A "
+                               "catalog, schema, table or column the target doesn't have is the usual "
+                               "cause; fix the mapping in the sidebar, or give the view its own SQL.")
 
             # ── model-column cascade: the table column it needs never got created (downstream) ──
             if model_col_bad:
@@ -5100,7 +5737,7 @@ elif step == 3:
 
             # ── the single action — only after discovery produced the complete set ──
             # One button applies everything ticked on this page: the target clean-up, then the
-            # bundle's realigns, recasings, drops and table prunes, then ONE validation (GSK
+            # bundle's realigns, recasings, drops and table prunes, then ONE validation (the customer
             # decision D6, 2026-11-26). Target first, so a refused or stopped clean-up leaves the
             # promotion exactly as it was; the bundle is computed before anything is written, so a
             # failure there happens before the target is touched.
@@ -5180,14 +5817,23 @@ elif step == 3:
                            notes=_bundle_notes(_summary))
                     st.rerun()
 
+        elif st.session_state.get("unpromotable_objects"):
+            # Never a pass: the objects above were left out of what was validated.
+            st.error("Not validated: " + ", ".join(
+                f"**{n}**" for n in st.session_state.unpromotable_objects)
+                + " can't be promoted by this tool, so a clean result would not cover them.")
         elif "validation_ok" in st.session_state:   # validated, and nothing blocking
-            tbls = mdls = leaves = 0
+            tbls = sqlvs = mdls = views = leaves = 0
             for i in filtered_items:
                 d = _parse_edoc(i.get("edoc", "{}"))
                 if "table" in d:
                     tbls += 1
+                elif "sql_view" in d:
+                    sqlvs += 1
                 elif "model" in d or "worksheet" in d:
                     mdls += 1
+                elif "view" in d:
+                    views += 1
                 elif "liveboard" in d or "answer" in d:
                     leaves += 1
             # Count the DISTINCT columns you chose to drop, not the running removal tally.
@@ -5195,13 +5841,15 @@ elif step == 3:
             # dependent model columns and formulas a drop takes with it — and (b) re-counts the same
             # drops each time a re-export re-applies the durable skip set. That's how 9 dropped
             # columns reported as 40. The cascade is still shown in Import Results.
-            dropped_count = len(st.session_state.get("dropped_col_names", set()) or set())
+            dropped_count = len(_drops_here())
             # Total distinct removals = the columns you chose PLUS the model columns / formulas that
             # came out with them. Showing both makes the two numbers reconcile instead of looking
             # like a discrepancy (the old single figure double-counted on every re-export).
             _total_removed = len(st.session_state.get("dropped_cascade_names", set()) or set())
             dropped_vizs  = st.session_state.get("dropped_vizs_count", 0)
-            msg = f"Validation passed — {tbls} table(s) + {mdls} model(s) OK."
+            msg = (f"Validation passed — {tbls} table(s)"
+                   + (f" + {sqlvs} SQL view(s)" if sqlvs else "")
+                   + f" + {mdls} model(s)" + (f" + {views} view(s)" if views else "") + " OK.")
             if dropped_count:
                 msg += f" {dropped_count} column(s) dropped"
                 if _total_removed > dropped_count:
@@ -5214,8 +5862,12 @@ elif step == 3:
                 msg += f" {leaves} liveboard/answer(s) will import after."
             st.success(msg)
 
-    _nav(3, can_next="discovered_meta" in st.session_state,
-          next_hint="Validate against the target to continue")
+    _nav(3, can_next=next_unlocked(st.session_state),
+          next_hint=("Resolve what the validation found and re-validate to continue"
+                     if ("discovered_meta" in st.session_state
+                         or "validation_ok" in st.session_state
+                         or st.session_state.get("validation_errors"))
+                     else "Validate against the target to continue"))
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -5250,8 +5902,26 @@ elif step == 4:
         _unchanged = len(_new_files) - len(_added) - len(_changed)
         _nochange  = (_main_files is not None and not _added and not _changed)
         st.session_state._git_nochange = _nochange
+        import hashlib
+        _bundle_sig = hashlib.md5(
+            "\n".join(sorted(it.get("edoc", "") for it in filtered_items)).encode()).hexdigest()
+        # The import on record belongs to the bundle it imported. Change the bundle afterwards (a
+        # column skipped on TML Validation) and that import says nothing about this one: without
+        # this, Git Operations showed the previous run's "Import complete.", no import button, and
+        # a Next that opened the previous run's results.
+        if st.session_state.get("_import_bundle_sig") not in (None, _bundle_sig):
+            for _k in ("import_phase", "import_core_results", "import_leaf_files",
+                       "import_leaf_errors", "import_core_failed", "merge_failed", "_import_bundle_sig",
+                       "import_results", "recon_report", "_rs_rows", "_rs_added", "_import_bundle_sig"):
+                st.session_state.pop(_k, None)
 
-        if _nochange:
+        if _nochange and st.session_state.get("_merged_bundle_sig") == _bundle_sig:
+            # main matches because this run's own Merge & Import just merged the PR.
+            _url = st.session_state.get("pr_url")
+            st.success(f"**Merged into `main` by this run.** "
+                       + (f"The pull request [{_url}]({_url}) is merged, so " if _url else "")
+                       + f"all {len(_new_files)} promoted file(s) on `main` match this promotion.")
+        elif _nochange:
             # Say WHEN they landed. "Nothing to commit" on its own reads like a failure, when the
             # usual cause is simply that this same content was committed by an earlier run.
             _when = ""
@@ -5273,9 +5943,7 @@ elif step == 4:
                 st.markdown(f"-  🆕 `{_p}`")
             for _p in _changed:
                 st.markdown(f"-  ✏️ `{_p}`")
-            import hashlib
-            _pr_sig = hashlib.md5(
-                "\n".join(sorted(it.get("edoc", "") for it in filtered_items)).encode()).hexdigest()
+            _pr_sig = _bundle_sig
             # Commit only when the bundle CHANGED since the last commit (content signature), so a
             # rerun doesn't re-commit, but going back to fix a column and returning updates the PR.
             if "pr_url" not in st.session_state or st.session_state.get("_pr_bundle_sig") != _pr_sig:
@@ -5383,6 +6051,7 @@ elif step == 4:
                         st.session_state.dropped_vizs_count = st.session_state.get("dropped_vizs_count", 0) + dropped_v
                     st.session_state.pop("recon_report", None)   # re-verify against target for this run
                     st.session_state.pop("_rs_rows", None)
+                    st.session_state.pop("_rs_added", None)
                     st.session_state.import_phase = "complete"
                     st.rerun()
 
@@ -5402,7 +6071,7 @@ elif step == 4:
                     # tick past the panel. Only a column that vanished from the SOURCE without
                     # anyone asking is a surprise worth stopping for.
                     _chosen = scan_names_for_drops(
-                        st.session_state.get("dropped_col_names") or set(),
+                        _drops_here(),
                         st.session_state.get("dropped_cascade_names") or set())
                     _expected, _surprise = [], []
                     for _s in silent:
@@ -5460,9 +6129,9 @@ elif step == 4:
                 # ── Target dependents of the columns being dropped ────────────────────────────
                 # Last gate before import. A column leaving the model can break answers and
                 # liveboards that already exist ON THE TARGET, and the operator usually cannot see
-                # all of them (GSK has no RBAC/OMS, so there is no limited-admin path).
+                # all of them (the customer has no RBAC/OMS, so there is no limited-admin path).
                 _scan_names = scan_names_for_drops(
-                    st.session_state.get("dropped_col_names") or set(),
+                    _drops_here(),
                     st.session_state.get("dropped_cascade_names") or set())
                 if _scan_names:
                     st.divider()
@@ -5474,8 +6143,7 @@ elif step == 4:
                             with st.status("Asking the target what depends on these columns…",
                                            expanded=True) as _ds:
                                 try:
-                                    _tnames = sorted({s.split("::")[0] for s in
-                                                      (st.session_state.get("dropped_col_names") or set())
+                                    _tnames = sorted({s.split("::")[0] for s in _drops_here()
                                                       if "::" in s})
                                     _ds.write(f"Resolving {len(_tnames)} table(s) on the target…")
                                     _tgt = target_client()
@@ -5518,6 +6186,29 @@ elif step == 4:
                                         _h["label"] = _src.get("label") or _h.get("type")
                                         _h["in_promotion"] = (
                                             (_h.get("name") or "").strip().lower() in _promo_names)
+                                    # Planned the way 2c plans it (target_cascade): a model loses
+                                    # the column, and a table that leaves dangling; an answer that
+                                    # uses it goes; a board loses only the tiles that use it.
+                                    # Nothing that does not use the column is touched, and no
+                                    # model is deleted here: a non-admin cannot delete one even as
+                                    # its owner (ps-internal 2026-12-10), so deleting what is built
+                                    # on it first destroyed that work for nothing.
+                                    _gcands = [{"id": _h["id"], "name": _h.get("name"),
+                                                "type": _h.get("type"),
+                                                "author": _h.get("author", "")}
+                                               for _h in _hits if not _h.get("in_promotion")]
+                                    _gplan = None
+                                    if _gcands:
+                                        _ds.write(f"Planning what clearing {len(_gcands)} "
+                                                  f"object(s) changes…")
+                                        _gplan = dict(zip(
+                                            ("roots", "nodes", "blocked", "disputed"),
+                                            plan_tree(_gcands, _scan_names, _gop_tml(_tgt),
+                                                      _gop_deps(_tgt), skip_names=_promo_names,
+                                                      qualified=_gop_qualified())))
+                                        _gplan["authors"] = {c["id"]: c["author"]
+                                                             for c in _gcands}
+                                    st.session_state._tgt_dep_plan = _gplan
                                     st.session_state._tgt_dep_rows = _hits
                                     st.session_state._tgt_dep_scanned = len(_uniq)
                                     st.session_state.pop("_tgt_del_last", None)
@@ -5529,20 +6220,24 @@ elif step == 4:
                                                      + str(_e)[:160], state="error")
                             st.rerun()
                     with _c2:
-                        st.caption("Only objects **this account can see**. GSK has no RBAC/OMS, so "
+                        st.caption("Only objects **this account can see**. Without RBAC/OMS on this cluster, "
                                    "an answer owned by someone else may exist and not appear here. "
                                    "A clean result is not proof that nothing depends on the column.")
                     _last_del = st.session_state.get("_tgt_del_last")
                     if _last_del:
-                        (st.success if _last_del["ok"] == _last_del["n"] else st.warning)(
-                            f"Deleted **{_last_del['ok']} of {_last_del['n']}** on the target. "
-                            f"A copy of each was saved first, in `{_last_del['snap']}`: import a "
-                            "file back to restore that object."
-                            + ("" if _last_del["ok"] == _last_del["n"] else
-                               "  The rest were NOT removed. The API accepts the request either "
-                               "way, so the account lacks rights on them and they have to go "
-                               "through their owner or an admin. They are still listed below and "
-                               "will still block the import."))
+                        # Each object's own outcome. A fixed "lacks rights" told the customer's operator
+                        # that about a model they authored (2026-12-09).
+                        (st.success if _last_del["status"] == "applied" else st.warning)(
+                            _last_del["reason"]
+                            + (f"  A copy of each object was saved first, in "
+                               f"`{_last_del['snap']}`: import a file back to restore it."
+                               if _last_del.get("snap") else "")
+                            + ("\n\n" + "\n".join(f"- **{_f[0]}**: {_f[1]}"
+                                                    for _f in _last_del["failed"])
+                               if _last_del.get("failed") else "")
+                            + ("\n\nCheck the target again before importing: its dependency "
+                               "state can lag a write by up to a minute."
+                               if _last_del["status"] == "applied" else ""))
                     if _dep_rows is not None:
                         if not _dep_rows:
                             st.success(f"No visible dependent uses these columns "
@@ -5550,16 +6245,15 @@ elif step == 4:
                                        f"checked).")
                         else:
                             import pandas as pd
-                            _dsel = st.session_state.setdefault("tgt_dep_selected", set())
-                            # Never offer an object this promotion is updating. It is listed so the
-                            # operator can see WHY it is implicated, but it is not a casualty — the
-                            # import rewrites it, and deleting it would take its own dependents with
-                            # it, most of which never used the dropped column.
-                            _inpromo = {_r.get("id") for _r in _dep_rows if _r.get("in_promotion")}
-                            for _gid in list(_dsel):
-                                if _gid in _inpromo:
-                                    _dsel.discard(_gid)
-                            _ddf = pd.DataFrame([{
+                            _n_break = sum(1 for _r in _dep_rows if not _r.get("in_promotion"))
+                            _n_own = len(_dep_rows) - _n_break
+                            st.warning(f"**{_n_break}** target object(s) reference a column this "
+                                       "promotion removes and would break, or make the import be "
+                                       "rejected."
+                                       + (f"  A further **{_n_own}** are part of this promotion "
+                                          "and are UPDATED in place, so they are left alone."
+                                          if _n_own else ""))
+                            st.dataframe(pd.DataFrame([{
                                 "#": _i + 1,
                                 "Object": _r.get("name") or "(unnamed)",
                                 "Type": _r.get("label") or _r.get("type") or "",
@@ -5568,116 +6262,16 @@ elif step == 4:
                                 "Tile(s)": (", ".join(v["id"] for v in (_r.get("vizzes") or []))
                                             + (f"  · of {_r.get('viz_total')}"
                                                if _r.get("viz_total") else "")) or "—",
-                                "Status": ("in this promotion — updated, not deleted"
-                                           if _r.get("in_promotion") else "would break"),
-                                "Delete?": (False if _r.get("in_promotion")
-                                            else _r.get("id") in _dsel),
-                                "_scoped": _r.get("id")} for _i, _r in enumerate(_dep_rows)],
-                                columns=["#", "Object", "Type", "Author", "Uses", "Tile(s)",
-                                         "Status", "Delete?", "_scoped"])
-                            _n_break = sum(1 for _r in _dep_rows if not _r.get("in_promotion"))
-                            _n_own = len(_dep_rows) - _n_break
-                            st.warning(f"**{_n_break}** target object(s) reference a column this "
-                                       "promotion removes and would break, or make the import be "
-                                       "rejected."
-                                       + (f"  A further **{_n_own}** are part of this promotion "
-                                          "and are UPDATED in place — never delete those, it would "
-                                          "take their own dependents with them." if _n_own else ""))
-                            _select_editor(
-                                _ddf, ["Delete?"], ["tgt_dep_selected"], "tgtdep",
-                                column_config={
-                                    "#":       st.column_config.TextColumn("#", width="small"),
-                                    "Object":  st.column_config.TextColumn("Object", width="large"),
-                                    "Type":    st.column_config.TextColumn("Type", width="small"),
-                                    "Author":  st.column_config.TextColumn("Author", width="medium"),
-                                    "Uses":    st.column_config.TextColumn("Uses", width="medium"),
-                                    "Tile(s)": st.column_config.TextColumn(
-                                        "Tile(s)", width="medium",
-                                        help="For a liveboard: the visualisation id(s) that use "
-                                             "the dropped column, and the board's total tiles."),
-                                    "Status":  st.column_config.TextColumn(
-                                        "Status", width="medium",
-                                        help="Objects in this promotion are rewritten by the "
-                                             "import, so they are never deletion candidates."),
-                                    "Delete?": st.column_config.CheckboxColumn(
-                                        "Delete?", width="small",
-                                        help="Permanently delete this object ON THE TARGET. "
-                                             "Ignored for rows that are part of this promotion."),
-                                },
-                                disabled=["#", "Object", "Type", "Author", "Uses", "Tile(s)",
-                                          "Status"])
-                            _picked = [r for r in _dep_rows
-                                       if r.get("id") in _dsel and not r.get("in_promotion")]
-                            if _picked:
-                                st.error(f"**{len(_picked)} object(s) will be PERMANENTLY DELETED "
-                                         f"on `{_cluster_host('target')}`.** It removes "
-                                         "someone else's work and ThoughtSpot has no undo. A copy "
-                                         "of each is saved first, so it can be imported back. "
-                                         "Type **DELETE** to confirm.")
-                                _typed = st.text_input("Confirm deletion", key="tgt_del_confirm",
-                                                       label_visibility="collapsed",
-                                                       placeholder="type DELETE")
-                                if st.button(f"Delete {len(_picked)} object(s) on the target",
-                                             key="do_tgt_del", type="secondary",
-                                             disabled=_typed.strip().upper() != "DELETE"):
-                                    import datetime as _dt
-                                    _gsnap = (Path(__file__).resolve().parent / "logs"
-                                              / "snapshots"
-                                              / _dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
-
-                                    def _gwrite(_n, _t):
-                                        _gsnap.mkdir(parents=True, exist_ok=True)
-                                        (_gsnap / _n).write_text(_t)
-                                        return str(_gsnap / _n)
-
-                                    def _gtml(_i):
-                                        try:
-                                            _x = target_client().export_tml([_i])
-                                            _it = _x if isinstance(_x, list) else _x.get("object", [])
-                                            return _it[0].get("edoc") if _it else None
-                                        except Exception:
-                                            return None
-
-                                    _res, _ok = {}, 0
-                                    with st.status("Deleting on the target…", expanded=True) as _dl:
-                                        # Every object is saved before the first one is deleted,
-                                        # and one that can't be saved stops the lot. Each delete
-                                        # is VERIFIED: ps-internal 2026-09-22, deleting an object
-                                        # you lack rights to returns 204 and changes nothing.
-                                        _dl.write("Saving each object's current TML…")
-                                        try:
-                                            _res, _gpaths = delete_after_snapshot(
-                                                _picked, _gtml, _gwrite,
-                                                target_client().delete_metadata_verified,
-                                                on_result=lambda _r, _okd, _s: _dl.write(
-                                                    ("✓ " if _okd else "✗ ")
-                                                    + f"{_r.get('name')}: {_s}"))
-                                        except Exception as _e:
-                                            _dl.update(label=f"Stopped before deleting anything: "
-                                                             f"{_e}", state="error")
-                                            _gpaths = None
-                                        if _gpaths is not None:
-                                            _dl.write(f"Saved {len(_gpaths)} file(s) to "
-                                                      f"`{_gsnap}`. Import one back to restore it.")
-                                            _log_target_delete(_cluster_host("target"), team_name,
-                                                               _picked, _res, snapshot=str(_gsnap))
-                                            _ok = sum(1 for v in _res.values() if v == "deleted")
-                                            _dl.update(label=f"Deleted {_ok} of {len(_picked)} "
-                                                             f"(copies in {_gsnap.name}, logged to "
-                                                             f"logs/target_deletes.jsonl)",
-                                                       state="complete" if _ok == len(_picked)
-                                                       else "error")
-                                    if _gpaths is not None:
-                                        # Kept for the next run: the rerun below clears this
-                                        # status box, and where the copies went must stay visible.
-                                        st.session_state._tgt_del_last = {
-                                            "ok": _ok, "n": len(_picked), "snap": str(_gsnap)}
-                                        st.session_state._tgt_dep_rows = [
-                                            r for r in _dep_rows
-                                            if _res.get(r.get("id")) != "deleted"]
-                                        _dsel.clear()
-                                        st.session_state.pop("tgt_del_confirm", None)
-                                        st.rerun()
+                                "Status": ("in this promotion — updated, not touched"
+                                           if _r.get("in_promotion") else "would break")}
+                                for _i, _r in enumerate(_dep_rows)]),
+                                hide_index=True, use_container_width=True)
+                            _gplan = st.session_state.get("_tgt_dep_plan")
+                            if _n_break and _gplan is None:
+                                st.info("Check the target again to plan the clean-up: this list "
+                                        "was read by an earlier version of the tool.")
+                            elif _gplan:
+                                _render_gop_plan(_gplan)
                     st.divider()
 
                 if st.button("Merge & Import to Target", type="primary",
@@ -5713,6 +6307,7 @@ elif step == 4:
                     _import_branch = gc.MAIN_BRANCH if _nochange else gc.DEV_BRANCH
                     for _k in ("import_results", "import_core_failed", "merge_failed"):
                         st.session_state.pop(_k, None)
+                    st.session_state._import_bundle_sig = _bundle_sig
 
                     # Feedback REPLACE (opt-in): free each existing target model's obj_id BEFORE import
                     # so the import creates a fresh model (clean feedback). Deps are re-pointed and the
@@ -5734,7 +6329,8 @@ elif step == 4:
                     promo_types = set()
                     for _it in filtered_items:
                         _d = _parse_edoc(_it.get("edoc", "{}"))
-                        if "table" in _d or "model" in _d or "worksheet" in _d:
+                        if ("table" in _d or "sql_view" in _d or "model" in _d
+                                or "worksheet" in _d or "view" in _d):
                             promo_types.add("LOGICAL_TABLE")
                         if "liveboard" in _d:
                             promo_types.add("LIVEBOARD")
@@ -5785,8 +6381,13 @@ elif step == 4:
                             }
                             st.session_state.import_phase = "core_failed"
                             st.rerun()
-                        if not _nochange and not gc.merge_pr():
-                            st.session_state.merge_failed = True
+                        if not _nochange:
+                            if gc.merge_pr():
+                                # Recorded so the page drawn after the import, which now finds
+                                # main matching, says this run merged it, not an earlier one.
+                                st.session_state._merged_bundle_sig = _bundle_sig
+                            else:
+                                st.session_state.merge_failed = True
                         # Feedback imports in a SEPARATE call AFTER tables+models commit. A first-time
                         # model+feedback in ONE batch fails (error 14500: feedback can't resolve the
                         # not-yet-committed model by obj_id) — and under ALL_OR_NONE that rolls the
@@ -5831,6 +6432,7 @@ elif step == 4:
                         st.session_state.import_results = core_results + leaf_results
                         st.session_state.pop("recon_report", None)   # re-verify against target for this run
                         st.session_state.pop("_rs_rows", None)
+                        st.session_state.pop("_rs_added", None)
                         st.session_state.import_phase = "complete"
                         st.rerun()
 
@@ -5857,7 +6459,9 @@ elif step == 5:
         # type we know from the promotion bundle (Table / Model / Liveboard / Answer).
         def _friendly(d):
             if "table" in d:                       return "Table"
+            if "sql_view" in d:                    return "SQL View"
             if "model" in d or "worksheet" in d:   return "Model"
+            if "view" in d:                        return "View"
             if "liveboard" in d:                   return "Liveboard"
             if "answer" in d:                      return "Answer"
             return ""
@@ -5866,12 +6470,16 @@ elif step == 5:
         for it in st.session_state.get("transformed_items", []):
             d = _parse_edoc(it.get("edoc", "{}"))
             ft = _friendly(d)
-            for k in ("table", "model", "worksheet", "liveboard", "answer"):
+            for k in ("table", "sql_view", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     type_by_name[node["name"]] = ft
                     if k in ("table", "model", "worksheet"):
                         extra = f"{len(node.get('columns', []) or [])} cols"
+                    elif k == "sql_view":
+                        extra = f"{len(node.get('sql_view_columns', []) or [])} cols"
+                    elif k == "view":
+                        extra = f"{len(node.get('view_columns', []) or [])} cols"
                     elif k == "liveboard":
                         extra = f"{len(node.get('visualizations', []) or [])} viz"
                     else:
@@ -5899,7 +6507,7 @@ elif step == 5:
                 expected_fb[it.get("info", {}).get("name", "")] = [
                     e.get("feedback_phrase") for e in (d.get("nls_feedback", {}) or {}).get("feedback", []) or []]
                 continue
-            for k in ("table", "model", "worksheet", "liveboard", "answer"):
+            for k in ("table", "sql_view", "model", "worksheet", "view", "liveboard", "answer"):
                 node = d.get(k)
                 if isinstance(node, dict) and node.get("name"):
                     promoted_objs.append({"name": node["name"], "obj_id": d.get("obj_id", ""),
@@ -6056,7 +6664,7 @@ elif step == 5:
         # What the promotion dropped / pruned, by name.
         ps           = st.session_state.get("prune_summary") or {}
         prune_names  = sorted(st.session_state.get("prune_tables", set()))
-        dropped_cols = sorted(st.session_state.get("dropped_col_names", set()))
+        dropped_cols = sorted(_drops_here())
         dropped_vizs = st.session_state.get("dropped_vizs_count", 0)
         if prune_names or dropped_cols or dropped_vizs:
             with st.expander("What was dropped / pruned from this promotion",
@@ -6123,8 +6731,7 @@ elif step == 5:
             _src_cdw   = st.session_state.get("_source_col_map") or {}
             _tgt_cdw   = st.session_state.get("_warehouse_col_map") or {}
             _landed    = st.session_state.get("_landed_col_map") or {}
-            _dropped_n = {str(d).strip().lower() for d in
-                          (st.session_state.get("dropped_col_names") or set())}
+            _dropped_n = {str(d).strip().lower() for d in _drops_here()}
             _recased_n = {str(r).strip().lower() for r in
                           (st.session_state.get("_recase_applied_set") or set())}
             _realign_n = {str(k).strip().lower(): v for k, v in
@@ -6223,7 +6830,7 @@ elif step == 5:
                     _e["promo"] += 1 if _r["Promoted"] == "✓" else 0
                     _e["land"] += 1 if _r["Target TML"] == "✓" else 0
                 # Two counts, named for WHERE the columns are. "Promoted" and "landed" meant
-                # different things to each side of the GSK call, so the table says what this run
+                # different things to each side of the customer call, so the table says what this run
                 # sent and what the target holds, and nothing else. (The source count and the
                 # not-promoted count moved into the per-column drill-down below.)
                 _tbl_rows = [{"Table": _t,
@@ -6327,7 +6934,7 @@ elif step == 5:
 
         # ── Sharing on the target ─────────────────────────────────────────────────────────
         # An import makes the promotion account the owner and carries no sharing (verified
-        # 2026-12-03), so without this the promoted copy is visible to nobody else. GSK asked
+        # 2026-12-03), so without this the promoted copy is visible to nobody else. The customer asked
         # for the source's shares to follow the content, and for its author to keep edit.
         st.divider()
         st.markdown("#### Sharing on the target")
@@ -6360,8 +6967,11 @@ elif step == 5:
                                                     for o in _objs if o["source_id"]])
                 _td = reshare.read_permissions(_tc, [(o["target_id"], o["meta_type"])
                                                     for o in _objs if o["target_id"]])
+                # Some customers name groups per cluster (-DEV-, -TEST-, -PROD-), so a group missing under
+                # its source name is looked up under the target's; it is only ever offered.
+                _ren = None if _LEGACY else reshare.name_swap(*_direction())
                 return reshare.plan(_objs, _sd, _td, reshare.principal_checker(_tc),
-                                    reshare.session_user(_tc))
+                                    reshare.session_user(_tc), rename=_ren)
 
             _rcol1, _rcol2 = st.columns([1, 4])
             with _rcol1:
@@ -6384,36 +6994,124 @@ elif step == 5:
             else:
                 import pandas as pd
                 _n = reshare.summary(_rs_rows)
-                _bits = [f"**{v}** {k}" for k, v in _n.items()]
+                _src_c, _tgt_c = _direction()
+                # The package is shared as a whole, so the summary names each group and user once,
+                # under how it stands across every promoted object. A count of object-by-object
+                # rows ("67 not on the target") read as 67 of something and told nobody who.
+                _label = {"failed": "Did not go through", "not confirmed": "Sent, not confirmed",
+                          "to share": "Will be shared with",
+                          "renamed": f"Found under their {_tgt_c} name, shared only if ticked below",
+                          "missing": f"Not on {_tgt_c}, so not shared",
+                          "has access": "Already have access"}
+                _lines = [f"**{_label[k]}** · " + reshare.names_line(v, levels=(k == "to share"))
+                          for k, v in reshare.who(_rs_rows).items()]
+                _gaps = [r for r in _rs_rows if not r.get("ptype")]
+                if _gaps:
+                    _lines.append("**Not checked** · " + ", ".join(
+                        f"`{r['object']}` ({r['status']})" for r in _gaps))
                 with _rcol2:
-                    st.markdown(" · ".join(_bits))
-                # Status sits next to what it is about, so it stays in view in a narrow window.
+                    st.markdown("  \n".join(_lines))
+                _done = reshare.shared_now(st.session_state.get("_rs_added") or [])
+                if _done:
+                    st.success(f"**Shared the package on {_tgt_c}** with "
+                               + reshare.names_line(_done, levels=True)
+                               + f". Each has the access it has on {_src_c}, confirmed by reading "
+                                 f"{_tgt_c} back.")
+                # Access and Status sit next to the object, so what happened stays in view when the
+                # wide name columns push the table past the window and it scrolls sideways.
+                # Both names, always filled: who it is shared with on the source, and who gets it on
+                # the target (the same name, a group's target-cluster name, or "not on <target>").
+                # A target-name column beside a source-name column filled only for renamed groups
+                # read as "this user is unknown on the source".
+                _on_src = [r["principal"] or "—" for r in _rs_rows]
+                _on_tgt = [("—" if not r.get("ptype") else
+                            reshare.name_on_target(r) or f"not on {_tgt_c}") for r in _rs_rows]
                 st.dataframe(_sno(pd.DataFrame([{
-                    "Object": r["object"], "Share with": r["principal"] or "—",
+                    "Object": r["object"],
                     "Access": reshare.WORD.get(r["level"], ""), "Status": r["status"],
+                    f"Name on {_src_c}": _s, f"Name on {_tgt_c}": _t,
                     "Group or user": reshare.KIND.get(r["ptype"], ""),
-                    "Why": r["why"], "Type": r["kind"]} for r in _rs_rows])),
-                    use_container_width=True, hide_index=True)
+                    "Why": r["why"], "Type": r["kind"]}
+                    for r, _s, _t in zip(_rs_rows, _on_src, _on_tgt)])),
+                    use_container_width=True, hide_index=True,
+                    # Group names run long and differ only in the middle (...-DEV-... against
+                    # ...-TEST-...), so each name column is as wide as its longest name.
+                    column_config={
+                        f"Name on {_src_c}": st.column_config.TextColumn(
+                            width=reshare.name_width(_on_src, st.__version__)),
+                        f"Name on {_tgt_c}": st.column_config.TextColumn(
+                            width=reshare.name_width(_on_tgt, st.__version__))})
+                _bad = reshare.problems(_rs_rows)
+                if _bad:
+                    _nf, _nc = _n.get("failed", 0), _n.get("not confirmed", 0)
+                    st.error(
+                        (f"**{_nf} share(s) did not go through:** "
+                         + "; ".join(_bad.get("failed", [])) + ". " if _nf else "")
+                        + (f"**{_nc} share(s) were sent but not confirmed:** "
+                           + "; ".join(_bad.get("not confirmed", [])) + ". " if _nc else "")
+                        + "Nothing was removed or lowered. Press **Check again** to re-read the "
+                          "target; anything still missing is offered again.")
                 if _n.get(reshare.MISSING):
-                    st.warning("Some groups or users don't exist on the target, so they were not "
-                               "shared. If a group has a different name there, share it by hand "
-                               "or create it, then check again.")
-                _todo = _n.get(reshare.ADD, 0)
-                if _todo and st.button(f"Add {_todo} share(s) on the target", type="primary",
-                                       key="rs_apply"):
+                    st.warning(f"If a group or user that isn't on {_tgt_c} goes by a different "
+                               "name there, share it by hand or create it, then press Check "
+                               "again.")
+                # Groups found only under the target cluster's name: listed for a decision, never
+                # shared by default, since a test group can hold different people on purpose.
+                _offers = reshare.rename_offers(_rs_rows)
+                _take = []
+                if _offers:
+                    st.markdown(f"##### Groups found under their {_tgt_c} name")
+                    st.caption(f"These groups don't exist on {_tgt_c} under the name they have on "
+                               f"{_src_c}, but a group with the {_tgt_c} name does. Nothing is "
+                               f"shared with them unless you tick it: check that the {_tgt_c} "
+                               "group is meant to get this content.")
+                    # A group gets the objects its source-cluster group has, never more, so the
+                    # line counts objects only when that is part of the package, not all of it.
+                    _pkg_n = len(success)
+                    for _s, _t, _c in _offers:
+                        _on = reshare.objects_with(_rs_rows, "USER_GROUP", _s)
+                        _part = _on < _pkg_n
+                        if st.checkbox(f"Share with `{_t}`"
+                                       + (f" on {_on} of the {_pkg_n} objects" if _part else "")
+                                       + f"  ·  shared on {_src_c} with `{_s}`"
+                                       + (f" on those {_on} only" if _part else ""),
+                                       value=False, key=f"rs_ren::{_s}::{_t}"):
+                            _take.append((_s, _t))
+                _pending = [{**r, "status": reshare.ADD} for r in _rs_rows
+                            if r["status"] == reshare.ADD
+                            or (r["status"] == reshare.RENAMED
+                                and (r["principal"], r.get("target_principal")) in _take)]
+                _to = reshare.who(_pending).get("to share", [])
+                # No button means nothing is left to share, which the page has to say: after a
+                # re-promotion updates objects in place they keep their shares, and an empty space
+                # where the button was read as "the sharing options are gone". Not said while a
+                # renamed group waits for a tick, a share failed, or a share just succeeded.
+                if not _to and not _offers and not _bad and not _done:
+                    st.info(f"Nothing left to share: every group and user that exists on {_tgt_c} "
+                            "already has access." if reshare.who(_rs_rows).get("has access") else
+                            f"Nothing to share: none of these groups or users exist on {_tgt_c}.")
+                if _to and st.button(f"Share the package with {reshare.count_words(_to)} on "
+                                     f"{_tgt_c}", type="primary", key="rs_apply"):
+                    reshare.accept_renames(_rs_rows, _take)
                     with st.spinner("Sharing on the target…"):
                         reshare.apply(target_client(), _rs_rows)
+                    # Kept for the success message, across Check again and a second share (a group
+                    # ticked later), until the next import.
+                    st.session_state._rs_added = (st.session_state.get("_rs_added") or []) + [
+                        dict(r) for r in _rs_rows if r["status"] == "added"]
                     try:
                         import datetime as _dt
                         (Path(__file__).parent / "logs").mkdir(exist_ok=True)
-                        with open(Path(__file__).parent / "logs" / "target_shares.jsonl", "a") as _fh:
+                        with open(Path(__file__).parent / "logs" / "target_shares.jsonl", "a",
+                                  encoding="utf-8") as _fh:
                             _fh.write(json.dumps({
                                 "ts": _dt.datetime.now().isoformat(timespec="seconds"),
                                 "host": _cluster_host("target"), "team": team_name,
                                 "direction": _direction(),
-                                "rows": [{k: r[k] for k in ("object", "kind", "target_id",
-                                                             "principal", "ptype", "level",
-                                                             "why", "status")}
+                                "rows": [{**{k: r[k] for k in ("object", "kind", "target_id",
+                                                               "principal", "ptype", "level",
+                                                               "why", "status")},
+                                          "shared_with": reshare.target_name(r)}
                                          for r in _rs_rows]}) + "\n")
                     except Exception:
                         pass

@@ -509,7 +509,7 @@
       '<h3>Column casing — two tiers</h3>'+
       '<p><b>Fast (on entry):</b> read casing from tables already modeled on the target — no warehouse round-trip.</p>'+
       '<p><b>Authoritative (opt-in):</b> read straight from the warehouse via <code>connection/search</code> with <code>data_warehouse_object_type=COLUMN</code>.</p>'+
-      '<div class="gotcha"><b>Why the split:</b> COLUMN introspection can be very slow or time out on some warehouses (the GSK 504) — so it must never block the export.</div>'},
+      '<div class="gotcha"><b>Why the split:</b> COLUMN introspection can be very slow or time out on some warehouses (the connection-read 504) — so it must never block the export.</div>'},
 
     's2-validate':{badge:'Engine',c:'var(--accent)',title:'Validate (probe)',body:
       callrow([{t:'metadata/tml/import · VALIDATE_ONLY'}])+

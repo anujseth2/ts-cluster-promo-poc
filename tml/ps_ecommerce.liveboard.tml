@@ -1,4 +1,4 @@
-obj_id: gsk_sisense_commerce_lb
+obj_id: sisense_commerce_lb
 liveboard:
   name: PS-ECommerce Overview
   description: Demo liveboard for the cross-cluster promotion (built on the PS-ECommerce model).

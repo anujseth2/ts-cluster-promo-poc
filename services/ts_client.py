@@ -23,7 +23,9 @@ _TRANSIENT = (requests.exceptions.ConnectionError,
               requests.exceptions.ChunkedEncodingError)
 _RETRY_BACKOFF = (3, 8, 20)   # seconds between attempts
 
-from services.tml_transformer import extract_model_refs, extract_table_refs
+from services.tml_transformer import (extract_model_refs, extract_table_refs, export_failures,
+                                      extract_model_ref_ids, extract_table_ref_ids, ref_key)
+from services.sql_view import table_refs
 
 
 METADATA_TYPES = ["LOGICAL_TABLE", "LIVEBOARD", "ANSWER"]
@@ -182,7 +184,17 @@ class TSClient:
         return results
 
     def _resolve_names_to_ids(self, names, obj_type: str = "LOGICAL_TABLE") -> Dict[str, str]:
-        """Map object names to GUIDs via metadata search. Absent names are simply missing.
+        return {n: v[0] for n, v in self._resolve_names(names, obj_type).items()}
+
+    @staticmethod
+    def _is_model_kind(subtype: str) -> bool:
+        """A LOGICAL_TABLE subtype that sits on other objects rather than on the warehouse:
+        a model or worksheet (WORKSHEET) or a ThoughtSpot View (AGGR_WORKSHEET)."""
+        sub = (subtype or "").upper()
+        return "WORKSHEET" in sub or sub == "MODEL"
+
+    def _resolve_names(self, names, obj_type: str = "LOGICAL_TABLE") -> Dict[str, tuple]:
+        """Map object names to (GUID, subtype) via metadata search. Absent names are simply missing.
 
         `identifier` is an EXACT, CASE-SENSITIVE match (verified on-cluster): a name that does
         not exist comes back as HTTP 200 with zero rows, never as an error. So an HTTPError here
@@ -210,9 +222,77 @@ class TSClient:
             items = data if isinstance(data, list) else data.get("metadata", [])
             for it in items:
                 if it.get("metadata_name") == name:
-                    out[name] = it.get("metadata_id")
+                    sub = ((it.get("metadata_header") or {}).get("type")
+                           or it.get("metadata_sub_type") or "")
+                    out[name] = (it.get("metadata_id"), sub)
                     break
         return out
+
+    def _lookup_exact(self, field: str, values) -> Dict[str, tuple]:
+        """LOGICAL_TABLEs by `obj_identifier` (obj_id) or `identifier` (GUID), batched.
+        Returns {value: (GUID, name, subtype)}; a value with no match is simply absent.
+
+        `identifier` does not match obj_ids (verified on-cluster: zero rows), `obj_identifier`
+        does. A cluster that rejects the field outright (400) leaves the caller to fall back on
+        the name; any other refusal is systemic and raises, as in _resolve_names."""
+        values = list(dict.fromkeys(v for v in values if v))
+        out = {}
+        for i in range(0, len(values), 100):
+            chunk = values[i:i + 100]
+            try:
+                data = self._post("/api/rest/2.0/metadata/search", {
+                    "metadata": [{"type": "LOGICAL_TABLE", field: v} for v in chunk],
+                    "record_size": 2 * len(chunk)})
+            except requests.HTTPError as e:
+                code = getattr(getattr(e, "response", None), "status_code", "?")
+                if code == 400:
+                    return {}
+                raise RuntimeError(
+                    f"the source refused a metadata lookup (HTTP {code}) while resolving what "
+                    "the selected objects are built on. Nothing was resolved.") from e
+            items = data if isinstance(data, list) else data.get("metadata", [])
+            for it in items:
+                key = it.get("metadata_obj_id") if field == "obj_identifier" else it.get("metadata_id")
+                if key in chunk:
+                    sub = ((it.get("metadata_header") or {}).get("type")
+                           or it.get("metadata_sub_type") or "")
+                    out.setdefault(key, (it.get("metadata_id"), it.get("metadata_name"), sub))
+        return out
+
+    def _resolve_refs(self, refs) -> List[tuple]:
+        """[(name, GUID, subtype)] for TML references, each resolved to the exact object: by its
+        obj_id, else its GUID (fqn), else, only when the TML gives neither, by name. A reference
+        whose obj_id or GUID finds nothing falls back to its name too. Unresolved ones are left
+        out, so the caller can report them as missing."""
+        by_oid = self._lookup_exact("obj_identifier", [r["obj_id"] for r in refs if r.get("obj_id")])
+        left = [r for r in refs if not (r.get("obj_id") and r["obj_id"] in by_oid)]
+        by_gid = self._lookup_exact("identifier", [r["fqn"] for r in left if r.get("fqn")])
+        left = [r for r in left if not (r.get("fqn") and r["fqn"] in by_gid)]
+        by_name = self._resolve_names({r["name"] for r in left}) if left else {}
+        out = []
+        for r in refs:
+            if r.get("obj_id") in by_oid:
+                gid, _, sub = by_oid[r["obj_id"]]
+            elif r.get("fqn") in by_gid:
+                gid, _, sub = by_gid[r["fqn"]]
+            elif r["name"] in by_name:
+                gid, sub = by_name[r["name"]]
+            else:
+                continue
+            out.append((r["name"], gid, sub))
+        return out
+
+    def _subtypes(self, ids) -> Dict[str, str]:
+        """GUID -> LOGICAL_TABLE subtype (e.g. ONE_TO_ONE_LOGICAL, SQL_VIEW), in one search."""
+        if not ids:
+            return {}
+        data = self._post("/api/rest/2.0/metadata/search", {
+            "metadata": [{"type": "LOGICAL_TABLE", "identifier": i} for i in ids],
+            "record_size": len(ids)})
+        items = data if isinstance(data, list) else data.get("metadata", [])
+        return {it.get("metadata_id"): ((it.get("metadata_header") or {}).get("type")
+                                        or it.get("metadata_sub_type") or "")
+                for it in items}
 
     # ── Dependency walk: mixed roots (leaves / models / tables) -> full stack ────
 
@@ -237,35 +317,78 @@ class TSClient:
         # 1. leaves -> referenced model names
         leaf_items  = []
         model_items = []
-        model_names = set()
+        model_refs  = []
+        names_by_id = {}
         if leaf_ids:
             raw   = self.export_tml(leaf_ids)
             leaf_items = raw if isinstance(raw, list) else raw.get("object", [])
             for it in leaf_items:
-                model_names |= set(extract_model_refs(_parse(it)))
-        model_map = self._resolve_names_to_ids(model_names) if model_names else {}
-        all_model_ids = list(dict.fromkeys(sel_models + list(model_map.values())))
+                model_refs += extract_model_ref_ids(_parse(it))
+        model_refs = list({ref_key(r): r for r in model_refs}.values())
+        model_names = {r["name"] for r in model_refs}
+        model_map, leaf_model_ids = {}, []
+        for nm, gid, _sub in (self._resolve_refs(model_refs) if model_refs else []):
+            model_map[nm] = gid
+            names_by_id[gid] = nm
+            leaf_model_ids.append(gid)
+        all_model_ids = list(dict.fromkeys(sel_models + leaf_model_ids))
 
-        # 2. all models (selected + leaf-derived) -> referenced table names
-        table_names = set()
-        if all_model_ids:
-            raw_m   = self.export_tml(all_model_ids)
-            model_items = raw_m if isinstance(raw_m, list) else raw_m.get("object", [])
-            for it in model_items:
-                table_names |= set(extract_table_refs(_parse(it)))
-        table_map = self._resolve_names_to_ids(table_names) if table_names else {}
-        all_table_ids = list(dict.fromkeys(sel_tables + list(table_map.values())))
+        # 2. all models (selected + leaf-derived) -> what they sit on. Usually tables, but a
+        # ThoughtSpot View sits on a model, and a model can sit on a view. Those come back as
+        # models and are walked in turn, so the stack is followed to the tables whatever the
+        # mix. A view put among the tables used to be exported as a table and skipped.
+        # Each reference is resolved by the obj_id/GUID the exported TML gives for it, not by its
+        # name: with duplicate names the name lookup took whichever object came first.
+        table_names, table_map, sub_by_id, table_gids = set(), {}, {}, []
+        seen_models, seen_refs = set(all_model_ids), set()
+        frontier = list(all_model_ids)
+        while frontier:
+            raw_m = self.export_tml(frontier)
+            got = raw_m if isinstance(raw_m, list) else raw_m.get("object", [])
+            model_items += got
+            refs = {}
+            for it in got:
+                for r in extract_table_ref_ids(_parse(it)):
+                    if ref_key(r) not in seen_refs:
+                        refs.setdefault(ref_key(r), r)
+            seen_refs |= set(refs)
+            table_names |= {r["name"] for r in refs.values()}
+            frontier = []
+            for nm, gid, sub in (self._resolve_refs(list(refs.values())) if refs else []):
+                names_by_id.setdefault(gid, nm)
+                if self._is_model_kind(sub):
+                    model_map[nm] = gid
+                    if gid not in seen_models:
+                        seen_models.add(gid)
+                        all_model_ids.append(gid)
+                        frontier.append(gid)
+                else:
+                    table_map[nm] = gid
+                    table_gids.append(gid)
+                    sub_by_id[gid] = sub
+        all_table_ids = list(dict.fromkeys(sel_tables + table_gids))
+        # A ThoughtSpot SQL View is a LOGICAL_TABLE too, so it lands among the tables and promotes
+        # like one. Say which ones they are so Select Assets can label them.
+        unknown = [i for i in sel_tables if i not in sub_by_id]
+        if unknown:
+            sub_by_id.update(self._subtypes(unknown))
+        sql_views = [i for i in all_table_ids if (sub_by_id.get(i) or "").upper() == "SQL_VIEW"]
 
         return {
             "leaf_ids":       leaf_ids,
             "model_ids":      all_model_ids,
             "table_ids":      all_table_ids,
             "model_map":      model_map,   # derived model name -> id
+            "names_by_id":    names_by_id, # derived id -> name (exact even when names repeat)
             "table_map":      table_map,   # derived table name -> id
             "leaf_items":     leaf_items,  # exported leaf TML items (for drop previews)
             "model_items":    model_items, # exported model TML items (for drop previews)
+            # Objects the source refused to export: their TML, and so what they sit on, is
+            # unknown, and they cannot be promoted. Named here so the page can say why.
+            "export_errors":  export_failures(leaf_items + model_items),
+            "sql_views":      sql_views,   # table ids that are SQL Views
             "missing_models": sorted(model_names - set(model_map)),
-            "missing_tables": sorted(table_names - set(table_map)),
+            "missing_tables": sorted(table_names - set(table_map) - set(model_map)),
         }
 
     def resolve_dependencies(self, leaf_ids: List[str]) -> Dict:
@@ -448,6 +571,19 @@ class TSClient:
                     "connection": (t.get("connection") or {}).get("name", ""),
                     "db": t.get("db", ""), "schema": t.get("schema", ""),
                     "db_table": t.get("db_table", "")}
+            # A SQL View reads its tables in its query: one entry per table that names its
+            # catalog, so the view's catalogs and schemas are mapped with the tables'.
+            v = d.get("sql_view") or {}
+            if v.get("name"):
+                for r in table_refs(v.get("sql_query") or ""):
+                    if not (r["catalog"] and r["schema"]):
+                        continue
+                    key = f"{v['name']}::sql::{r['catalog']}.{r['schema']}.{r['table']}".lower()
+                    out[key] = {
+                        "id": (it.get("info") or {}).get("id", ""), "name": v["name"],
+                        "connection": (v.get("connection") or {}).get("name", ""),
+                        "db": r["catalog"], "schema": r["schema"], "db_table": r["table"],
+                        "sql_view": True}
         return out
 
     def list_connection_names(self) -> list:
@@ -766,7 +902,7 @@ class TSClient:
         An absent name used to be read as "not visible to this account". It is not: the search
         `identifier` is an EXACT, case-sensitive match, so a name that differs by a trailing space,
         a doubled space or a typographic dash misses entirely, and the operator was told they
-        could not see an object they owned (GSK 2026-10-01). So a miss on the exact search now
+        could not see an object they owned (customer run 2026-10-01). So a miss on the exact search now
         falls back to listing the type and matching on a normalised name, and a REFUSED search
         raises instead of looking like a miss.
         """
@@ -896,6 +1032,15 @@ class TSClient:
             elif '"code":13003' in body.replace(" ", "") or "13003" in body:
                 detail = ("the target says no such object — it may already be gone, or it is not "
                           "visible to this account.")
+            elif "Failed to delete LOGICAL_TABLE entries" in body:
+                # Two causes, one message (VERIFIED ps-internal 2026-12-09/10): a model with an
+                # answer or liveboard built on it, for any account; AND a model with nothing on it,
+                # for a non-admin with edit access or even ownership. So it is never "lacks
+                # rights" alone, and never "not a permissions problem" either.
+                detail = ("ThoughtSpot refused to delete this model. It does that while answers "
+                          "or liveboards are still built on it, and also when this account may "
+                          "edit the model but is not allowed to delete models (a non-admin got "
+                          "this on a model with nothing built on it, even as its owner).")
             elif status == 403:
                 detail = "the account lacks rights to delete it; its owner or an admin must."
             else:
@@ -1095,6 +1240,37 @@ class TSClient:
             return "the account lacks DATAMANAGEMENT or ADMINISTRATION."
         return f"HTTP {resp.status_code}: {body}"
 
+    @staticmethod
+    def _is_name_clash(resp) -> bool:
+        """True when update-obj-id refused an obj_id because it equals another object's NAME.
+
+        Seen on a customer cluster 2026-12-11: HTTP 400, code 13146, "Cannot set obj_id to the name of an
+        existing object in this org", for tables whose name is shared by a second table. A name
+        slug suggested for such a table can never be set, while one for a uniquely named table
+        sets fine."""
+        try:
+            body = json.dumps(resp.json())
+        except Exception:
+            body = resp.text or ""
+        return "13146" in body or "name of an existing object" in body
+
+    def _held_by_namesake(self, resp, m) -> bool:
+        """True when the obj_id was refused as taken (14009) and the object holding it has the
+        same NAME as the one being set (m["name"]).
+
+        Seen on a customer cluster 2026-12-11: of two tables both named "dimvendor - deprecated",
+        one already had obj_id dimvendor_deprecated, so the same slug suggested for the other
+        was refused as taken rather than as a shared name (13146). Same cause, same fallback.
+        A holder with a different name is left as an error for the operator."""
+        name = (m.get("name") or "").strip().lower()
+        if not name or "already held" not in self._obj_id_error(resp):
+            return False
+        try:
+            holder = self.find_holder_of_obj_id(m["new_obj_id"])
+        except Exception:
+            holder = None
+        return bool(holder) and (holder.get("name") or "").strip().lower() == name
+
     def _explain_obj_id_failure(self, resp, wanted_obj_id: str) -> str:
         """The reason, plus WHO is holding the obj_id when that is the reason.
 
@@ -1120,7 +1296,9 @@ class TSClient:
 
     def update_obj_ids(self, mappings: List[Dict]) -> bool:
         """
-        Set obj_id on existing objects. mappings: [{"identifier": <guid>, "new_obj_id": <str>}].
+        Set obj_id on existing objects. mappings: [{"identifier": <guid>, "new_obj_id": <str>}],
+        each optionally with "fallback_obj_id": tried when new_obj_id is refused because another
+        object has that NAME (13146), or holds it and has the same name as m["name"] (14009). Fallbacks used are listed in self.obj_id_fallbacks as (asked, set).
         POST /metadata/update-obj-id (10.8.0.cl+). Needs DATAMANAGEMENT or ADMINISTRATION.
         Returns True on success (HTTP 204 No Content); raises RuntimeError naming the offending
         object when it fails.
@@ -1129,21 +1307,31 @@ class TSClient:
         response says nothing about which. On failure this retries them individually to name the
         culprit — without that, a 20-object fix reports a single opaque 500.
         """
+        self.obj_id_fallbacks = []
         if not mappings:
             return True
         resp = self._update_obj_id_once(mappings)
         if resp.status_code in (200, 204):
             return True
-        if len(mappings) == 1:
+        if len(mappings) == 1 and not mappings[0].get("fallback_obj_id"):
             raise RuntimeError(self._explain_obj_id_failure(resp, mappings[0]["new_obj_id"]))
         bad, ok = [], 0
         for m in mappings:
-            r1 = self._update_obj_id_once([m])
+            r1 = resp if len(mappings) == 1 else self._update_obj_id_once([m])
+            if r1.status_code not in (200, 204) and m.get("fallback_obj_id") \
+                    and (self._is_name_clash(r1) or self._held_by_namesake(r1, m)):
+                # The suggested obj_id is the object's own name, and another object has that
+                # name, so the platform refuses it. Use the fallback (name + short GUID) instead.
+                r1 = self._update_obj_id_once([{**m, "new_obj_id": m["fallback_obj_id"]}])
+                if r1.status_code in (200, 204):
+                    self.obj_id_fallbacks.append((m["new_obj_id"], m["fallback_obj_id"]))
             if r1.status_code in (200, 204):
                 ok += 1
             else:
                 bad.append(f"`{m['new_obj_id']}` — "
                            + self._explain_obj_id_failure(r1, m["new_obj_id"]))
+        if not bad:
+            return True
         raise RuntimeError(
             f"{ok} of {len(mappings)} obj_id(s) set; {len(bad)} failed:\n- " + "\n- ".join(bad))
 
@@ -1275,7 +1463,7 @@ class TSClient:
                 path = _op.join(d, "import_raw.jsonl") if base.startswith("validate") else path
             import os
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a") as fh:
+            with open(path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, default=str) + "\n")
         except Exception:
             pass
@@ -1290,7 +1478,7 @@ class TSClient:
         for t in tml_strings or []:
             try:
                 d = json.loads(t) if str(t).strip().startswith("{") else yaml.safe_load(t)
-                kind = next((k for k in ("table", "model", "worksheet", "liveboard", "answer")
+                kind = next((k for k in ("table", "model", "worksheet", "view", "liveboard", "answer")
                              if isinstance(d, dict) and k in d), "?")
                 node = (d.get(kind) or {}) if isinstance(d, dict) else {}
                 out.append({"kind": kind,

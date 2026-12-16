@@ -1,13 +1,13 @@
 """Which content a team covers.
 
 A team is scoped by its tags, by an AD group, or by both. With an AD group the team's content is
-what the group's members created (GSK, Nov 2026: "a team is an AD group, and its content is what
+what the group's members created (the customer, Nov 2026: "a team is an AD group, and its content is what
 the group's members authored"). With both, content must match both: created by a member AND
 carrying one of the tags.
 
 In config/teams.local.json:
 
-    "Respiratory": {"ad_group": "GSK-TS-Respiratory-Authors", "tags": []}
+    "Analytics": {"ad_group": "TS-Analytics-Authors", "tags": []}
 
 The group is looked up on the SOURCE cluster of the direction being promoted. Its direct members
 count; members of a group nested inside it do not, and the operator is told when there are any.

@@ -32,6 +32,13 @@ def test_a_corrupt_file_reads_as_no_choices_rather_than_crashing(tmp_path):
     assert tc.load(p, "A") == tc.empty()
 
 
+def test_a_hand_edited_utf8_file_reads_the_same_on_windows(tmp_path):
+    """Read in the machine's default (cp1252 on Windows), É becomes Ã‰ and the team is lost."""
+    p = tmp_path / "choices.json"
+    p.write_bytes('{"Équipe Hépatologie": {"drop_columns": ["t::Région"]}}'.encode("utf-8"))
+    assert tc.load(p, "Équipe Hépatologie")["drop_columns"] == ["t::Région"]
+
+
 def test_describe_says_what_will_be_applied():
     lines = tc.describe({"drop_columns": ["t::legacy_code"], "realign_types": {"t::amount": "VARCHAR"},
                          "recase_target": {"t::Region": "REGION"}})

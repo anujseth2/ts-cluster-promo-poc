@@ -6,6 +6,7 @@ tested here with a dict in place of st.session_state.
 """
 import copy
 import json
+import pytest
 
 from services import resolution_apply as ra
 from services import team_choices as tc
@@ -285,3 +286,26 @@ def test_settle_keeps_the_bundle_ticks_for_an_action_that_did_not_apply_them():
     assert state["wh_drop_selected"] == {"fact_sales::week"}
     assert state["tm_drop_selected"] == {"t::c"}
     assert "discovered_findings" not in state and "discovered_meta" not in state
+
+
+# ── next_unlocked: Next follows the latest validation, whichever action ran it ──────────────
+
+from services.resolution_apply import next_unlocked  # noqa: E402
+
+BLOCK = {"kind": "missing_in_target_warehouse"}
+WARN = {"kind": "type_mismatch", "severity": "warning"}
+
+
+@pytest.mark.parametrize("state, opened", [
+    ({}, False),                                                              # nothing ran yet
+    ({"discovered_meta": {"reason": "clean"}, "discovered_findings": []}, True),
+    ({"discovered_meta": {"reason": "clean"}, "discovered_findings": [BLOCK]}, False),
+    ({"discovered_meta": {"reason": "no_progress"}, "discovered_findings": [BLOCK]}, False),
+    ({"discovered_meta": {"reason": "clean"}, "discovered_findings": [WARN]}, True),
+    ({"discovered_meta": {"reason": "request_failed"}, "discovered_findings": []}, False),
+    ({"validation_ok": ["a"], "validation_errors": []}, True),                # clean apply
+    ({"validation_ok": ["a"], "validation_errors": [{"name": "t"}]}, False),  # blocked apply
+    ({"validation_errors": []}, False),                                       # lagging target
+])
+def test_next_unlocked(state, opened):
+    assert next_unlocked(state) is opened
