@@ -1,7 +1,7 @@
 """L1: services/clusters — named clusters and the directions content may move between them."""
 from services import clusters as cl
 
-GSK = {"TS_CLUSTERS": "dev, test, prod", "TS_FORBIDDEN_DIRECTIONS": "test:prod"}
+THREE = {"TS_CLUSTERS": "dev, test, prod", "TS_FORBIDDEN_DIRECTIONS": "test:prod"}
 
 
 def test_without_clusters_the_original_two_blocks_are_the_one_direction():
@@ -10,9 +10,9 @@ def test_without_clusters_the_original_two_blocks_are_the_one_direction():
 
 
 def test_test_and_prod_never_touch_each_other():
-    c = cl.clusters_from_env(GSK)
+    c = cl.clusters_from_env(THREE)
     assert c == {"dev": "DEV", "test": "TEST", "prod": "PROD"}
-    dirs = cl.allowed_directions(c, cl.forbidden_pairs(GSK))
+    dirs = cl.allowed_directions(c, cl.forbidden_pairs(THREE))
     assert ("test", "prod") not in dirs and ("prod", "test") not in dirs
     assert set(dirs) == {("dev", "test"), ("dev", "prod"), ("test", "dev"), ("prod", "dev")}
 
@@ -36,5 +36,5 @@ def test_a_single_direction_setup_saves_where_it_always_has():
 
 
 def test_remembered_choices_are_kept_per_direction():
-    assert cl.choices_key("Respiratory", ("dev", "prod"), False) == "Respiratory [dev->prod]"
-    assert cl.choices_key("Respiratory", ("source", "target"), True) == "Respiratory"
+    assert cl.choices_key("Analytics", ("dev", "prod"), False) == "Analytics [dev->prod]"
+    assert cl.choices_key("Analytics", ("source", "target"), True) == "Analytics"

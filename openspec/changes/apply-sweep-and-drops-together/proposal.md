@@ -6,7 +6,7 @@ On TML Validation, after a dry run finds both target blockers (error 14544, "del
 dependents") and columns to drop, the operator has to apply each one on its own, and each one
 validates again. The target clean-up ("What the target holds") has its own Apply, which writes to
 the target and re-validates. "Apply all resolutions & re-validate" applies the column drops and
-re-validates. A GSK run that needs both costs two or three validations against a cold Databricks
+re-validates. A customer run that needs both costs two or three validations against a cold Databricks
 warehouse, and in between the page drops out of the single "Apply all" mode into per-section
 buttons. This was held back on 2026-11-06 because it touches target deletes, the bundle, saved
 choices and the validation state together, which is where that day's regressions came from.
@@ -112,8 +112,8 @@ clean-up's cached walk of the target.
 - `services/import_diagnostics.py` or a new small module: a pure function for the bundle part, so
   the order realign, recase, drop, prune can be tested without Streamlit.
 - Tests: new unit tests for the run-a-plan sequence, the bundle part, and the state left behind.
-  `tests/test_target_cascade.py`, `tests/test_gsk_replay_2026_11_06.py` and
-  `tests/test_gsk_replay_2026_11_06_respbio.py` must keep passing unchanged.
+  `tests/test_target_cascade.py`, `tests/test_replay_2026_11_06.py` and
+  `tests/test_replay_2026_11_06_alpha.py` must keep passing unchanged.
 - Logs: `logs/target_deletes.jsonl` (unchanged shape), `logs/apply_detail.jsonl` (new
   `combined_apply` tag), `logs/validate_runs.jsonl` (one record per action instead of two or three).
 - No change to the ThoughtSpot or GitHub APIs used, to the config files, or to

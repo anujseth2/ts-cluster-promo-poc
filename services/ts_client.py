@@ -902,7 +902,7 @@ class TSClient:
         An absent name used to be read as "not visible to this account". It is not: the search
         `identifier` is an EXACT, case-sensitive match, so a name that differs by a trailing space,
         a doubled space or a typographic dash misses entirely, and the operator was told they
-        could not see an object they owned (GSK 2026-10-01). So a miss on the exact search now
+        could not see an object they owned (customer run 2026-10-01). So a miss on the exact search now
         falls back to listing the type and matching on a normalised name, and a REFUSED search
         raises instead of looking like a miss.
         """

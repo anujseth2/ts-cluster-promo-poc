@@ -1,7 +1,7 @@
 """Every text file the app reads or writes names its encoding.
 
 Without one, Python uses the machine's default: UTF-8 on a Mac, but a Windows code page (cp1252)
-on the GSK machine. There, a TML snapshot holding a character the code page lacks fails to save,
+on the customer's machine. There, a TML snapshot holding a character the code page lacks fails to save,
 and the clean-up stops before deleting anything; one it can hold is saved in the code page, not
 UTF-8. This test reads the source, so it fails on any OS, not only on the Windows CI runner.
 """

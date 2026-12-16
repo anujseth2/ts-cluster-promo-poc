@@ -111,8 +111,8 @@ def _walk(seeds, column_names, fetch_tml, fetch_deps, skip_ids=(), skip_names=()
     namedn = {str(n).strip().lower() for n in (named or ()) if str(n).strip()}
     # Columns dropped with their table, as `table::COL`. A model column carries a qualified
     # column_id, so matching it against a BARE name hits every same-named column on every other
-    # table. GSK 2026-10-09: dropping dim_customer_guidance_respbio_br::SEGMENT planned a strip of
-    # dim_air_customer_guidance_respbio_br::SEGMENT, which the operator never asked to touch.
+    # table. Customer run 2026-10-09: dropping dim_customer_guidance_alpha_br::SEGMENT planned a strip of
+    # dim_air_customer_guidance_alpha_br::SEGMENT, which the operator never asked to touch.
     qual = {str(q).strip().lower() for q in (qualified or ()) if str(q).strip() and "::" in str(q)}
     # A bare name is only safe to match unqualified when nothing told us which table it came from
     # — e.g. ThoughtSpot's own error text, which names the column but not its table.
@@ -133,7 +133,7 @@ def _walk(seeds, column_names, fetch_tml, fetch_deps, skip_ids=(), skip_names=()
 
         edoc = fetch_tml(oid)
         if not edoc:
-            # GSK 2026-10-09: an answer the walk found hanging off the model, which ThoughtSpot
+            # Customer run 2026-10-09: an answer the walk found hanging off the model, which ThoughtSpot
             # never named as blocking, could not be read — and that refused the whole cascade.
             # The platform's own 14544 list is authoritative about what blocks, so an unreadable
             # object it did NOT name is a bystander: leave it alone rather than stopping over it.
@@ -457,7 +457,7 @@ def missing_capabilities(actions, client):
 def stale_after_apply(problems, planned):
     """True when every remaining complaint names only objects this plan already removed.
 
-    ThoughtSpot's dependency state lags a write. GSK 2026-10-08: a cascade stripped a column from
+    ThoughtSpot's dependency state lags a write. Customer run 2026-10-08: a cascade stripped a column from
     a blocking model at 22:43:40, the validate at 22:44 still failed naming a dependent that was
     already gone, and the validate at 22:45 passed — byte-identical bundle, nothing changed in
     between. So a re-check fired immediately after an apply can report a blocker that no longer

@@ -14,10 +14,10 @@ from services.import_diagnostics import (
 
 def test_table_cleanup_flags_empty_table():
     # all columns dropped -> 0 left -> import "0 columns. Not allowed." -> must drop the table.
-    item = {"edoc": json.dumps({"table": {"name": "lupus_x", "columns": []}}), "info": {"name": "t"}}
+    item = {"edoc": json.dumps({"table": {"name": "beta_x", "columns": []}}), "info": {"name": "t"}}
     f = table_cleanup_findings([item])
     assert len(f) == 1 and f[0]["kind"] == "drop_table" and f[0]["reason"] == "empty"
-    assert f[0]["table"] == "lupus_x"
+    assert f[0]["table"] == "beta_x"
 
 
 def test_table_cleanup_flags_disconnected_table():
@@ -103,12 +103,12 @@ def test_classify_type_mismatch():
 def test_classify_drop_blocked_names_the_table_not_columns():
     # Real platform format (error 14544): names only the blocked TABLE, never the column/dependent.
     err = ("Unable to import tml due to following errors:<br/>- "
-           "<b>fact_time_out_details_respbio_br</b>: Deleted columns have dependents.<br/><br/>"
+           "<b>fact_time_out_details_alpha_br</b>: Deleted columns have dependents.<br/><br/>"
            "<b>SOLUTION:</b><br/>Either fix the error objects or remove those objects.<br/>")
     f = classify_import_errors([{"name": "unknown", "status": "ERROR", "error": err}])
     blocked = [x for x in f if x["kind"] == "drop_blocked_by_dependents"]
     assert len(blocked) == 1
-    assert blocked[0]["object"] == "fact_time_out_details_respbio_br"
+    assert blocked[0]["object"] == "fact_time_out_details_alpha_br"
     assert blocked[0]["columns"] == [] and blocked[0]["dependents"] == []
 
 
@@ -123,30 +123,30 @@ def test_classify_drop_blocked_multiple_tables():
 
 def test_classify_drop_blocked_column_level_names_column_and_deps():
     # Format B (also 14544): names the deleted COLUMN and its dependent object(s).
-    err = ("Deleted columns have dependents.<br/>- <b>NUCALA_POTENTIAL</b></br>"
-           "<ul><li>Respbio Subnational Performance </li></ul><br/><b>SOLUTION:</b> fix.")
+    err = ("Deleted columns have dependents.<br/>- <b>BRANDX_POTENTIAL</b></br>"
+           "<ul><li>Alpha Subnational Performance </li></ul><br/><b>SOLUTION:</b> fix.")
     f = classify_import_errors([{"name": "unknown", "status": "ERROR", "error": err}])
     blocked = [x for x in f if x["kind"] == "drop_blocked_by_dependents"]
     assert len(blocked) == 1
-    assert blocked[0].get("column") == "NUCALA_POTENTIAL"
-    assert blocked[0]["dependents"] == ["Respbio Subnational Performance"]
+    assert blocked[0].get("column") == "BRANDX_POTENTIAL"
+    assert blocked[0]["dependents"] == ["Alpha Subnational Performance"]
 
 
 def test_classify_join_unresolved_14540_named_table_not_other():
-    err = ("Error while translating <b>1st</b> join of <b>dim_cid_targets_respbio_br</b>. "
-           "<br/>No matches found for table dim_cid_targets_respbio_br.<br/>")
+    err = ("Error while translating <b>1st</b> join of <b>dim_cid_targets_alpha_br</b>. "
+           "<br/>No matches found for table dim_cid_targets_alpha_br.<br/>")
     f = classify_import_errors([{"name": "unknown", "status": "ERROR", "error": err}])
     assert [x["kind"] for x in f] == ["join_unresolved"]           # not "other"
-    assert "dim_cid_targets_respbio_br" in f[0]["tables"]
+    assert "dim_cid_targets_alpha_br" in f[0]["tables"]
 
 
 def test_classify_invalid_formula_ids():
     err = ("Model/Worksheet columns use invalid formula IDs.<br/>- <b>Bio Pen (COPD)</b>"
-           "<ul><li>* formula_Bio Pen (COPD)</li></ul>- <b>Nucala Target Count (HCP)</b>"
-           "<ul><li>* formula_Nucala Target Count (HCP)</li></ul><b>SOLUTION:</b> fix them.")
+           "<ul><li>* formula_Bio Pen (COPD)</li></ul>- <b>Brandx Target Count (HCP)</b>"
+           "<ul><li>* formula_Brandx Target Count (HCP)</li></ul><b>SOLUTION:</b> fix them.")
     f = classify_import_errors([{"name": "M", "status": "ERROR", "error": err}])
     assert len(f) == 1 and f[0]["kind"] == "invalid_formula_ids"
-    assert set(f[0]["formulas"]) == {"Bio Pen (COPD)", "Nucala Target Count (HCP)"}
+    assert set(f[0]["formulas"]) == {"Bio Pen (COPD)", "Brandx Target Count (HCP)"}
 
 
 def test_drop_columns_by_formula_name_removes_formula_and_column():
@@ -164,30 +164,30 @@ def test_drop_columns_by_formula_name_removes_formula_and_column():
 
 def test_drop_cascades_formula_that_references_a_dropped_formula():
     # A formula that references ANOTHER formula does so by its `formula_<name>` id form:
-    #   "Nucala Target Reach (HCP)"  ->  [formula_Nucala Target Count (HCP)]
+    #   "Brandx Target Reach (HCP)"  ->  [formula_Brandx Target Count (HCP)]
     # Dropping the referenced formula must also drop the referencing one (and its surfacing
     # column), else it dangles as a "Schema validation failed" on import. Regression for the
-    # GSK Respbio model: _refs_any matched bare names but not the `formula_` prefix. (grounded)
+    # Customer Alpha model: _refs_any matched bare names but not the `formula_` prefix. (grounded)
     doc = {"model": {"name": "M",
         "columns": [
-            {"name": "Nucala Target Count (HCP)", "column_id": "formula_Nucala Target Count (HCP)"},
-            {"name": "Nucala Target Reach (HCP)", "column_id": "formula_Nucala Target Reach (HCP)"},
+            {"name": "Brandx Target Count (HCP)", "column_id": "formula_Brandx Target Count (HCP)"},
+            {"name": "Brandx Target Reach (HCP)", "column_id": "formula_Brandx Target Reach (HCP)"},
             {"name": "Region", "column_id": "t::Region"},
         ],
         "formulas": [
-            {"id": "formula_Nucala Target Count (HCP)", "name": "Nucala Target Count (HCP)",
+            {"id": "formula_Brandx Target Count (HCP)", "name": "Brandx Target Count (HCP)",
              "expr": "count([t::HCP])"},
-            {"id": "formula_Nucala Target Reach (HCP)", "name": "Nucala Target Reach (HCP)",
-             "expr": "[formula_Nucala Target Count Called on (HCP)] / [formula_Nucala Target Count (HCP)]"},
+            {"id": "formula_Brandx Target Reach (HCP)", "name": "Brandx Target Reach (HCP)",
+             "expr": "[formula_Brandx Target Count Called on (HCP)] / [formula_Brandx Target Count (HCP)]"},
         ]}}
     item = {"edoc": json.dumps(doc), "info": {"name": "M"}}
-    fixed, man = drop_columns([item], {"Nucala Target Count (HCP)"})   # drop the referenced formula
+    fixed, man = drop_columns([item], {"Brandx Target Count (HCP)"})   # drop the referenced formula
     out = json.loads(fixed[0]["edoc"])["model"]
     fnames = {f["name"] for f in out["formulas"]}
     cnames = {c["name"] for c in out["columns"]}
-    assert "Nucala Target Count (HCP)" not in fnames         # the dropped formula
-    assert "Nucala Target Reach (HCP)" not in fnames         # references it via formula_ id -> cascaded
-    assert "Nucala Target Reach (HCP)" not in cnames         # its surfacing column too
+    assert "Brandx Target Count (HCP)" not in fnames         # the dropped formula
+    assert "Brandx Target Reach (HCP)" not in fnames         # references it via formula_ id -> cascaded
+    assert "Brandx Target Reach (HCP)" not in cnames         # its surfacing column too
     assert "Region" in cnames                                 # unrelated column kept
 
 
@@ -371,12 +371,12 @@ def test_warehouse_type_findings_one_pass():
 
 
 def test_isolation_pass_does_not_relabel_warnings_as_errors():
-    # GSK 2026-09-16. Validating each file alone surfaces that file's WARNING too. The isolation
+    # Customer run 2026-09-16. Validating each file alone surfaces that file's WARNING too. The isolation
     # pass collected any non-OK result as a "failure" and then classified it with a hardcoded
     # status of ERROR, so two accepted realignments came back as blocking issues — counted twice,
     # once under "Accepted with a warning" and again under "Other validation errors".
     from services.import_diagnostics import is_blocking_result, classify_import_errors, blocking
-    per_file = [{"name": "fact_subnational_respbio_br", "status": "WARNING",
+    per_file = [{"name": "fact_subnational_alpha_br", "status": "WARNING",
                  "error": "DataType is being changed for column having name CALLS and "
                           "db_column_name CALLS."},
                 {"name": "some_model", "status": "ERROR", "error": "Schema validation failed."}]
@@ -390,16 +390,16 @@ def test_isolation_pass_does_not_relabel_warnings_as_errors():
 
 
 def test_invalid_column_property_names_the_column_and_the_property():
-    # VERBATIM bytes from the GSK run of 2026-09-16T22:52:08 (debug bundle), not a reconstruction.
+    # VERBATIM bytes from the customer run of 2026-09-16T22:52:08 (debug bundle), not a reconstruction.
     # Note the shapes that broke an earlier parse: the column sits after a literal "- " rather than
     # inside <li>, the property is "* calendar" inside <li>, and SOLUTION is bolded.
     from services.import_diagnostics import classify_import_errors
     msg = ("Model/Worksheet columns have invalid properties.<br/>- <b>"
-           "fact_subnational_day_bridge_respbio_br::DAY_DATE_FIELD</b><br/><ul><li>* calendar</li>"
+           "fact_subnational_day_bridge_alpha_br::DAY_DATE_FIELD</b><br/><ul><li>* calendar</li>"
            "</ul><br/><b>SOLUTION:</b><br/>Use one of the valid properties.<br/>")
     found = classify_import_errors([{"name": "unknown", "status": "ERROR", "error": msg}])
     assert [f["kind"] for f in found] == ["invalid_column_property"]
-    assert found[0]["columns"] == ["fact_subnational_day_bridge_respbio_br::DAY_DATE_FIELD"]
+    assert found[0]["columns"] == ["fact_subnational_day_bridge_alpha_br::DAY_DATE_FIELD"]
     assert found[0]["properties"] == ["calendar"]
 
 
@@ -437,15 +437,15 @@ def test_nested_list_markup_does_not_run_onto_one_line():
 
 
 def test_warning_status_is_not_an_issue_to_resolve():
-    # GSK 2026-09-15. Realigning CALLS and primary_target made ThoughtSpot return status WARNING
+    # Customer run 2026-09-15. Realigning CALLS and primary_target made ThoughtSpot return status WARNING
     # with "DataType is being changed ..." — the platform CONFIRMING the realign it applied. Every
     # non-OK status counted as an error, so a promotion with nothing wrong reported "2 issue(s) to
     # resolve before import" and the probe never converged.
     from services.import_diagnostics import classify_import_errors, blocking, warnings_only
-    res = [{"name": "fact_subnational_respbio_br", "type": "LOGICAL_TABLE", "status": "WARNING",
+    res = [{"name": "fact_subnational_alpha_br", "type": "LOGICAL_TABLE", "status": "WARNING",
             "error": "DataType is being changed for column having name CALLS and "
                      "db_column_name CALLS."},
-           {"name": "copd_targets_to_trelegy", "type": "LOGICAL_TABLE", "status": "WARNING",
+           {"name": "copd_targets_to_brandz", "type": "LOGICAL_TABLE", "status": "WARNING",
             "error": "DataType is being changed for column having name primary_target and "
                      "db_column_name primary_target. This change may break the dependents "
                      "models/worksheets, answers, etc of this column."},
@@ -463,7 +463,7 @@ def test_warning_status_is_not_an_issue_to_resolve():
 def _unused_authorization_failure_names_the_object_not_the_connection():
     # The hint used to send the operator to check the CONNECTION, which is not what the payload
     # says. It names a pre-existing target LOGICAL_TABLE, and checking connection sharing finds
-    # nothing wrong — which is how this error survived two GSK sessions.
+    # nothing wrong — which is how this error survived two customer sessions.
     from services.import_diagnostics import friendly_error
     msg = ('Unable to save worksheet. Error Code: AUTHORIZATION_FAILURE Incident Id: 8f74b135 '
            'Error Message: No permission to update objects: {   "LOGICAL_TABLE": [     '
@@ -498,16 +498,16 @@ def test_pruning_a_table_takes_its_formula_column_with_it():
 
 
 def test_model_column_unresolved_is_named_not_unknown():
-    # GSK 2026-09-11, the second error on screen. ThoughtSpot sends no object name for it, so it
+    # Customer run 2026-09-11, the second error on screen. ThoughtSpot sends no object name for it, so it
     # rendered as "unknown" under Other validation errors with nothing to act on — even though the
     # body names the culprit exactly. It is the downstream half of the PATIENT_AGE type failure.
     from services.import_diagnostics import classify_import_errors
     msg = ("Unable to create model column(s). These column_id/formula_id values are incorrect:"
-           "<br/>fact_subnational_patient_bridge_respbio_br::PATIENT_AGE")
+           "<br/>fact_subnational_patient_bridge_alpha_br::PATIENT_AGE")
     found = classify_import_errors([{"name": "unknown", "type": None,
                                      "status": "ERROR", "error": msg}])
     assert [f["kind"] for f in found] == ["model_column_unresolved"]
-    assert found[0]["object"] == "fact_subnational_patient_bridge_respbio_br"
+    assert found[0]["object"] == "fact_subnational_patient_bridge_alpha_br"
     assert found[0]["column"] == "PATIENT_AGE"
     # several columns in one message are each named
     many = ("Unable to create model column(s). These column_id/formula_id values are incorrect:"
@@ -518,21 +518,21 @@ def test_model_column_unresolved_is_named_not_unknown():
 
 
 def test_within_family_type_drift_is_flagged_not_swallowed():
-    # GSK 2026-09-11 regression. PATIENT_AGE was DOUBLE in the TML and an integer in Databricks.
+    # Customer run 2026-09-11 regression. PATIENT_AGE was DOUBLE in the TML and an integer in Databricks.
     # Both are the "num" family, so the old family-level rule stayed silent — the drift table
     # rendered EMPTY while ThoughtSpot hard-failed ("DataType DOUBLE does not match CDW DataType"),
     # taking the table down and cascading into the model that used the column.
     from services.import_diagnostics import warehouse_type_findings
-    doc = {"table": {"name": "fact_subnational_patient_bridge_respbio_br",
-                     "db": "hive_metastore", "schema": "us_speciality_analytics",
-                     "db_table": "fact_subnational_patient_bridge_respbio_br", "columns": [
+    doc = {"table": {"name": "fact_subnational_patient_bridge_alpha_br",
+                     "db": "hive_metastore", "schema": "us_analytics",
+                     "db_table": "fact_subnational_patient_bridge_alpha_br", "columns": [
         {"db_column_name": "PATIENT_AGE", "db_column_properties": {"data_type": "DOUBLE"}}]}}
     # bigint is what Databricks DESCRIBE returns; INT64 is what the connection/search COLUMN path
     # and the modeled fallback return for the same column. Both must flag against DOUBLE.
     for _cdw in ("int", "bigint", "smallint", "INT64"):
         found = warehouse_type_findings(
             [{"edoc": json.dumps(doc)}],
-            {"fact_subnational_patient_bridge_respbio_br": {"patient_age": _cdw}})
+            {"fact_subnational_patient_bridge_alpha_br": {"patient_age": _cdw}})
         assert [f["column"] for f in found] == ["PATIENT_AGE"], f"{_cdw} vs DOUBLE must flag"
         assert found[0]["source_type"] == "DOUBLE"
 
@@ -543,10 +543,10 @@ def test_scan_names_cover_every_spelling_of_a_dropped_column():
     # report nothing, which reads as "safe to drop" — the most dangerous way for this to fail.
     from services.import_diagnostics import scan_names_for_drops, dependents_using_columns
     names = scan_names_for_drops(
-        {"fact_subnational_respbio_br::CALLS"},
-        {"Calls", "fact_subnational_respbio_br.CALLS", "Total Calls Formula"})
+        {"fact_subnational_alpha_br::CALLS"},
+        {"Calls", "fact_subnational_alpha_br.CALLS", "Total Calls Formula"})
     assert "calls" in names                                   # physical, unqualified
-    assert "fact_subnational_respbio_br::calls" in names      # as scoped in the drop set
+    assert "fact_subnational_alpha_br::calls" in names      # as scoped in the drop set
     assert "total calls formula" in names                     # a cascaded formula name
     # and those names actually catch an answer that refers to the column by display name
     ans = {"id": "a1", "name": "Calls by Rep", "type": "ANSWER",
@@ -692,7 +692,7 @@ def test_integer_width_is_never_drift():
     # floating point width is likewise not drift
     assert not _flags("amt", "DOUBLE", "decimal(10,2)")
     assert not _flags("amt", "DOUBLE", "float")
-    # but every pair that ACTUALLY hard-failed at GSK still flags
+    # but every pair that ACTUALLY hard-failed at the customer still flags
     assert _flags("PATIENT_AGE", "DOUBLE", "bigint"), "float vs int hard-fails (PATIENT_AGE)"
     assert _flags("PATIENT_AGE", "DOUBLE", "INT64")
     assert _flags("HCP_ID", "VARCHAR", "bigint"), "str vs int hard-fails (HCP_ID)"
@@ -778,16 +778,16 @@ def test_realign_ignores_bare_and_empty():
 
 
 def test_source_absent_flags_only_out_of_sync_column_case_insensitively():
-    # respbio_fact has an out-of-sync column (opus_priority_account) gone from the source CDW;
+    # alpha_fact has an out-of-sync column (opus_priority_account) gone from the source CDW;
     # CID (upper in TML) matches cid in the warehouse case-insensitively and must NOT be flagged;
     # a table the source read couldn't cover (ghost) is skipped -> no false positive.
-    items = [_tbl_item("respbio_fact", ["amount", "opus_priority_account"]),
+    items = [_tbl_item("alpha_fact", ["amount", "opus_priority_account"]),
              _tbl_item("dim_cid", ["CID"]),
              _tbl_item("ghost", ["x"])]
-    src_map = {"respbio_fact": {"amount": "amount"}, "dim_cid": {"cid": "cid"}}
+    src_map = {"alpha_fact": {"amount": "amount"}, "dim_cid": {"cid": "cid"}}
     found = warehouse_missing_findings(items, src_map, connection="src")
     assert sorted((f["object"], f["column"]) for f in found) == \
-        [("respbio_fact", "opus_priority_account")]
+        [("alpha_fact", "opus_priority_account")]
 
 
 # ── friendly_error (humanised messages) ─────────────────────────────────────────
@@ -1029,10 +1029,10 @@ def test_a_column_you_dropped_is_not_a_silent_drop_risk():
 
 from services.import_diagnostics import distinct_causes, rejected_for_others
 
-_NOTICE = ("Unable to import tml due to following errors:<br/>- <b>dim_location_respbio_br</b>: "
+_NOTICE = ("Unable to import tml due to following errors:<br/>- <b>dim_location_alpha_br</b>: "
            "Deleted columns have dependents.<br/><br/><b>SOLUTION:</b><br/>Either fix the error "
            "objects or remove those objects from import and then re-import.<br/>")
-_SPECIFIC = ("Deleted columns have dependents.<br/>- <b>CITY</b><ul><li>OE test - Respbio "
+_SPECIFIC = ("Deleted columns have dependents.<br/>- <b>CITY</b><ul><li>OE test - Alpha "
              "Subnational Performance</li></ul><br/><b>SOLUTION:</b><br/>Either replace the "
              "deleted columns, or remove the dependencies.<br/>")
 
@@ -1043,7 +1043,7 @@ def test_batch_notice_on_another_file_is_rejected_for_others():
 
 def test_batch_notice_naming_the_file_itself_is_its_own_failure():
     assert not rejected_for_others(
-        {"name": "dim_location_respbio_br", "status": "ERROR", "error": _NOTICE})
+        {"name": "dim_location_alpha_br", "status": "ERROR", "error": _NOTICE})
 
 
 def test_a_specific_error_is_never_rejected_for_others():
@@ -1055,14 +1055,14 @@ def test_notice_plus_its_own_detail_is_not_rejected_for_others():
         {"name": "x", "status": "ERROR", "error": _NOTICE + "Formula Revenue is invalid."})
 
 
-def test_gsk_run_shape_counts_two_causes_not_thirty_one():
+def test_customer_run_shape_counts_two_causes_not_thirty_one():
     # 29 files carry the batch notice, the blocked table carries the detail, and one model column
     # has an invalid property: two causes.
     results = ([{"name": f"file_{i}", "status": "ERROR", "error": _NOTICE} for i in range(29)]
-               + [{"name": "dim_location_respbio_br", "status": "ERROR", "error": _SPECIFIC},
+               + [{"name": "dim_location_alpha_br", "status": "ERROR", "error": _SPECIFIC},
                   {"name": "OE test", "status": "ERROR",
                    "error": "Model/Worksheet columns have invalid properties.<br/>- "
-                            "fact_subnational_day_bridge_respbio_br::DAY_DATE_FIELD * calendar"}])
+                            "fact_subnational_day_bridge_alpha_br::DAY_DATE_FIELD * calendar"}])
     found = classify_import_errors(results)
     assert len(distinct_causes(found)) == 2
     assert sum(1 for r in results if rejected_for_others(r)) == 29

@@ -1,13 +1,13 @@
-"""GSK 2026-12-09, Source Of Business on gsk-dev to gsk-test.
+"""Customer run 2026-12-09, Bookings Model from dev to test.
 
-The operator left out dim_launch_date_alignment_sob.week_id. The model uses that table twice, as
+The operator left out dim_launch_date_alignment_bkg.week_id. The model uses that table twice, as
 `(Monthly)` and `(weekly)`, and only the `(weekly)` alias joins the fact on Week_ID. The drop removed
 that join, but the table stayed joined through `(Monthly)`, so the table-level checks found nothing
 to prune and `(weekly)` sat in the model with no join. ThoughtSpot refused the model with an unnamed
 "Schema validation failed", every file validated on its own, and the refused model could not replace
 the target's copy, which kept blocking the column (14544).
 
-The model shape is the one captured from GSK's logs on 2026-11-06 (test_gsk_replay_2026_11_06).
+The model shape is the one captured from the customer's logs on 2026-11-06 (test_replay_2026_11_06).
 """
 import json
 
@@ -16,13 +16,13 @@ from services.import_diagnostics import (
     prune_tables_whole, table_cleanup_findings,
 )
 from services.joins import join_key_impact
-from tests.test_gsk_replay_2026_11_06 import DIM, FACT, MODEL
+from tests.test_replay_2026_11_06 import DIM, FACT, MODEL
 
 WEEKLY = DIM + " (weekly)"
 MONTHLY = DIM + " (Monthly)"
 DROP = DIM + "::week_id"
 DIM_TABLE = {"guid": "d1", "obj_id": DIM + "_tbl", "table": {
-    "name": DIM, "db": "hive_metastore", "schema": "us_speciality_analytics", "db_table": DIM,
+    "name": DIM, "db": "hive_metastore", "schema": "us_analytics", "db_table": DIM,
     "columns": [{"name": n, "db_column_name": n, "properties": {"column_type": "ATTRIBUTE"}}
                 for n in ("445_MONTH_ID", "Week_ID", "DIAGNOSIS", "LAUNCH_MONTH_NUMBER",
                           "LAUNCH_WEEK_NUMBER")]}}
@@ -69,7 +69,7 @@ def test_pruning_the_alias_keeps_the_table_and_its_other_alias():
     left = json.dumps(model)
     assert WEEKLY not in left, left                       # no entry, column or formula refers to it
     assert [mt.get("alias") or mt["name"] for mt in model["model_tables"]] == \
-        [FACT, "dim_sob_weekly_monthly (weekly)", MONTHLY]
+        [FACT, "dim_bkg_weekly_monthly (weekly)", MONTHLY]
     monthly = next(mt for mt in model["model_tables"] if mt.get("alias") == MONTHLY)
     assert len(monthly["joins"]) == 1                     # the Monthly join is untouched
     assert {c["name"] for c in model["columns"]} == \

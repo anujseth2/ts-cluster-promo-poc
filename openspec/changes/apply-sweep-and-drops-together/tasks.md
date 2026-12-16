@@ -72,7 +72,7 @@ built separately on `fix/d7-drop-whole` (prunes are session-only), and 2.3 follo
 ## 6. Regression checks across the groups
 
 - [x] 6.1 Run the full suite. Verify: every test passes, the skipped count is still 53, and the passed count is 2232 plus the new tests.
-- [x] 6.2 Run `tests/test_gsk_replay_2026_11_06.py` and `tests/test_gsk_replay_2026_11_06_respbio.py`. Verify: they pass, and `git diff --stat` shows neither file changed.
+- [x] 6.2 Run `tests/test_replay_2026_11_06.py` and `tests/test_replay_2026_11_06_alpha.py`. Verify: they pass, and `git diff --stat` shows neither file changed.
 
 ## 7. Live check on ps-internal
 

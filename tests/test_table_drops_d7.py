@@ -1,8 +1,8 @@
-"""L1: which tables a promotion may drop whole, and which it pre-ticks (GSK decision D7).
+"""L1: which tables a promotion may drop whole, and which it pre-ticks (customer decision D7).
 
 FACT_SIDE is the model ThoughtSpot exported on ps-internal 2026-12-07 (dev org, "JK Fact-side
 Model"): the fact declares its joins, and names the two aliases of the franchise dim in `with`.
-ALIAS_SIDE is the other shape it exports, the one GSK's Source Of Business uses: each alias
+ALIAS_SIDE is the other shape it exports, the one the customer's Bookings Model uses: each alias
 declares its own join to the fact.
 """
 import json
@@ -67,7 +67,7 @@ def test_both_join_shapes_lose_the_dim_when_its_key_is_dropped():
 
 def test_a_table_still_joined_through_one_alias_is_not_dropped_whole():
     # Only the east alias loses its join. Dropping the TABLE would take the still-joined west alias
-    # with it, so the table is never flagged; the east alias is, on its own (GSK 2026-12-09).
+    # with it, so the table is never flagged; the east alias is, on its own (customer run 2026-12-09).
     mts = json.loads(ALIAS_SIDE[0]["edoc"])["model"]["model_tables"]
     mts[2]["joins"] = []
     items = [{"edoc": json.dumps({"model": {"name": "JK", "model_tables": mts,

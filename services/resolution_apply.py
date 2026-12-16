@@ -3,7 +3,7 @@
 On TML Validation, once a dry run has found what stands in the way, one action applies everything
 the operator ticked: the target clean-up ("What the target holds", run by
 target_cascade.run_plan), then the bundle changes (realign, recase, drop, prune), then one
-VALIDATE_ONLY of the resulting bundle. GSK decision D6 (2026-11-26): one validation after the
+VALIDATE_ONLY of the resulting bundle. Customer decision D6 (2026-11-26): one validation after the
 combined apply, the plain validate both earlier apply paths ran, not the multi-pass dry run.
 Next follows whichever of the two ran last (next_unlocked).
 

@@ -1,4 +1,4 @@
-obj_id: gsk_sisense_commerce
+obj_id: sisense_commerce
 model:
   name: PS-ECommerce
   description: |

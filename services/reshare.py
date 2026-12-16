@@ -2,7 +2,7 @@
 
 Importing TML makes the importing account the owner of what it creates and carries no sharing
 (verified on ps-internal 2026-12-03), so a promoted object lands visible only to the promotion
-account. GSK's requirement (Nov 2026): the target copy gets the same shares as the source, same
+account. The customer's requirement (Nov 2026): the target copy gets the same shares as the source, same
 groups and users at the same level, and the object's author gets edit (MODIFY) on it.
 
 The rules:

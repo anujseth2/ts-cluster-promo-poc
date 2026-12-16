@@ -86,7 +86,7 @@ DIRECTIONS = allowed_directions(CLUSTERS, forbidden_pairs(os.environ))
 # config/teams.json is TRACKED and holds the shipped defaults. The live config is
 # config/teams.local.json, which is gitignored. Keeping them apart is not tidiness: the moment
 # anyone edits their teams against a real cluster, a tracked config file diverges from the repo
-# and every subsequent `git pull` refuses to merge. That is exactly what stalled the GSK box
+# and every subsequent `git pull` refuses to merge. That is exactly what stalled the customer's machine
 # repeatedly, and no sequence of git commands fixes it while the file stays tracked.
 TEAMS_FILE  = Path(__file__).parent / "config" / "teams.json"
 TEAMS_LOCAL = Path(__file__).parent / "config" / "teams.local.json"
@@ -1753,7 +1753,7 @@ def _prepare_bundle():
             # FAST PATH ONLY during export — a TML metadata read of tables already modeled on the
             # target, no warehouse round-trip. The authoritative CDW column read (via connection/
             # search) is OPT-IN on this page, because COLUMN introspection can be very slow or time
-            # out on some warehouses (the GSK 504) and must NEVER block the export.
+            # out on some warehouses (the connection-read 504) and must NEVER block the export.
             try:
                 column_case_map = target_client().table_column_cases(names)
             except Exception:
@@ -1845,7 +1845,7 @@ def _prepare_bundle():
             st.session_state._sqlv_notes = _sqlv_notes
             st.session_state._column_case_map = column_case_map
             # The TARGET warehouse is read HERE, at export (the direct hive read that actually works
-            # on GSK — the old connection/search "Verify" button 504'd on hive and was redundant with
+            # on the customer's cluster — the old connection/search "Verify" button 504'd on hive and was redundant with
             # this). So the missing-column check treats these as warehouse-verified with no extra
             # click. Empty when no target DBX creds → the check falls back to modeled columns.
             st.session_state._warehouse_col_map = _hive
@@ -3415,7 +3415,7 @@ elif step == 3:
 
         # The TARGET warehouse is read automatically at export (the direct hive read above), and the
         # discovery step validates against the target as well, so there is no separate "verify against
-        # the target warehouse" button anymore — it used the connection/search path that 504s on GSK
+        # the target warehouse" button anymore — it used the connection/search path that 504s on the customer's cluster
         # and only duplicated what already happens. The one explicit warehouse action left is the
         # SOURCE check further down, which is the only warehouse we cannot see any other way.
         if st.session_state.get("_warehouse_col_map"):
@@ -3628,7 +3628,7 @@ elif step == 3:
             work = [dict(it) for it in items]
             seen, passes, clean, reason = {}, 0, False, "no_progress"
             # ThoughtSpot reports ONE missing column per table per validation, so a table missing
-            # four columns costs four rounds (GSK RespBio 2026-11-06: five passes, where September
+            # four columns costs four rounds (customer run 2026-11-06: five passes, where September
             # runs that dropped the same columns first took one). The target warehouse read at
             # export already knows every missing column, so hide all of those on the copy before
             # the first pass. Warehouse-verified only: a guess from the modeled columns could hide
@@ -3707,7 +3707,7 @@ elif step == 3:
                         # ADD the per-file attributions; do not replace. An error that does not
                         # reproduce when files are validated one at a time — a cross-object
                         # permission failure, say — has no per-file counterpart, and replacing the
-                        # list dropped it off the screen entirely. GSK 2026-09-15: the real blocker
+                        # list dropped it off the screen entirely. Customer run 2026-09-15: the real blocker
                         # (AUTHORIZATION_FAILURE on a target logical table) vanished this way,
                         # leaving only two harmless warnings and a count of "2 issues".
                         _ik = {finding_key(x) for x in _itemized}
@@ -4742,7 +4742,7 @@ elif step == 3:
                     # ONLY what is actually in this bundle. _promo_id2name starts life as
                     # name_by_id, which is EVERY asset listed from the source, so unioning it in
                     # marked any object that merely exists on the source as "being promoted".
-                    # GSK 2026-10-08: the bundle was one model plus 30 tables, the blocker was a
+                    # Customer run 2026-10-08: the bundle was one model plus 30 tables, the blocker was a
                     # DIFFERENT model the operator owns, and the panel told him there was nothing
                     # to do about it. It was never in the promotion, so nothing rewrote it, and he
                     # was left with no way to act on the only thing standing in his way.
@@ -4884,8 +4884,8 @@ elif step == 3:
                                        and not _jgroups)
                         # The rewrite only happens if the promoted version itself imports. When it
                         # has its own error in the same validation, the target keeps its current
-                        # copy and that copy is what blocks (GSK 2026-11-06: a 14547 on Source Of
-                        # Business kept it blocking, while this said there was nothing to clear).
+                        # copy and that copy is what blocks (customer run 2026-11-06: a 14547 on the Bookings
+                        # Model kept it blocking, while this said there was nothing to clear).
                         _own_err = [f for f in findings if f["kind"] != "drop_blocked_by_dependents"]
                         _msg = ("ThoughtSpot also lists "
                                 + ", ".join(f"**{n}**" for n in _inpromo)
@@ -5081,7 +5081,7 @@ elif step == 3:
                 # by dropping keeps reappearing one re-validate at a time.
                 _already_gone = st.session_state.get("dropped_col_names", set())
                 # Every reason a reported mismatch does NOT become a row, so the table can never
-                # sit there empty next to a red type error with nothing to click (the GSK demo).
+                # sit there empty next to a red type error with nothing to click (the customer demo).
                 _rows, _void_rows, _quiet_agree, _quiet_gone = [], [], [], []
                 for f in sorted(type_mismatch, key=lambda x: ((x.get("object") or "").lower(),
                                                               (x.get("column") or "").lower())):
@@ -5412,7 +5412,7 @@ elif step == 3:
             # ── whole tables to prune: emptied (0 columns) or disconnected (join key dropped) ──
             # Found on validation's throwaway copy, which drops every column it can. Ticked only
             # when the drops ticked on this page right now really empty the table or cut it off
-            # from a model it is joined in on the source (GSK decision D7, 2026-11-26), so a
+            # from a model it is joined in on the source (customer decision D7, 2026-11-26), so a
             # table that stays connected, say because a column is realigned instead, is never
             # dropped by default.
             # Validation's copy sets a missing column aside before it validates and prunes what
@@ -5737,7 +5737,7 @@ elif step == 3:
 
             # ── the single action — only after discovery produced the complete set ──
             # One button applies everything ticked on this page: the target clean-up, then the
-            # bundle's realigns, recasings, drops and table prunes, then ONE validation (GSK
+            # bundle's realigns, recasings, drops and table prunes, then ONE validation (the customer
             # decision D6, 2026-11-26). Target first, so a refused or stopped clean-up leaves the
             # promotion exactly as it was; the bundle is computed before anything is written, so a
             # failure there happens before the target is touched.
@@ -6129,7 +6129,7 @@ elif step == 4:
                 # ── Target dependents of the columns being dropped ────────────────────────────
                 # Last gate before import. A column leaving the model can break answers and
                 # liveboards that already exist ON THE TARGET, and the operator usually cannot see
-                # all of them (GSK has no RBAC/OMS, so there is no limited-admin path).
+                # all of them (the customer has no RBAC/OMS, so there is no limited-admin path).
                 _scan_names = scan_names_for_drops(
                     _drops_here(),
                     st.session_state.get("dropped_cascade_names") or set())
@@ -6220,12 +6220,12 @@ elif step == 4:
                                                      + str(_e)[:160], state="error")
                             st.rerun()
                     with _c2:
-                        st.caption("Only objects **this account can see**. GSK has no RBAC/OMS, so "
+                        st.caption("Only objects **this account can see**. Without RBAC/OMS on this cluster, "
                                    "an answer owned by someone else may exist and not appear here. "
                                    "A clean result is not proof that nothing depends on the column.")
                     _last_del = st.session_state.get("_tgt_del_last")
                     if _last_del:
-                        # Each object's own outcome. A fixed "lacks rights" told GSK's operator
+                        # Each object's own outcome. A fixed "lacks rights" told the customer's operator
                         # that about a model they authored (2026-12-09).
                         (st.success if _last_del["status"] == "applied" else st.warning)(
                             _last_del["reason"]
@@ -6830,7 +6830,7 @@ elif step == 5:
                     _e["promo"] += 1 if _r["Promoted"] == "✓" else 0
                     _e["land"] += 1 if _r["Target TML"] == "✓" else 0
                 # Two counts, named for WHERE the columns are. "Promoted" and "landed" meant
-                # different things to each side of the GSK call, so the table says what this run
+                # different things to each side of the customer call, so the table says what this run
                 # sent and what the target holds, and nothing else. (The source count and the
                 # not-promoted count moved into the per-column drill-down below.)
                 _tbl_rows = [{"Table": _t,
@@ -6934,7 +6934,7 @@ elif step == 5:
 
         # ── Sharing on the target ─────────────────────────────────────────────────────────
         # An import makes the promotion account the owner and carries no sharing (verified
-        # 2026-12-03), so without this the promoted copy is visible to nobody else. GSK asked
+        # 2026-12-03), so without this the promoted copy is visible to nobody else. The customer asked
         # for the source's shares to follow the content, and for its author to keep edit.
         st.divider()
         st.markdown("#### Sharing on the target")

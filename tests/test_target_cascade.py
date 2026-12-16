@@ -52,7 +52,7 @@ def test_the_whole_tree_is_walked_and_each_kind_handled_differently():
 
 
 def test_an_object_that_cannot_be_read_blocks_the_whole_cascade():
-    # GSK has no RBAC/OMS, so part of the tree is routinely invisible. A half-applied cascade
+    # The customer has no RBAC/OMS, so part of the tree is routinely invisible. A half-applied cascade
     # leaves the target inconsistent AND the import still blocked.
     actions, blocked = plan_cascade(
         [{"id": "hidden", "name": "Someone Else's Model", "type": "LOGICAL_TABLE"}],
@@ -489,7 +489,7 @@ def test_an_attribute_that_is_not_callable_does_not_count_as_the_method():
 
 # ── the platform lags a write, and that is not a failed cascade ──────────────────────────────
 #
-# GSK 2026-10-08: the cascade stripped a column from a blocking model at 22:43:40. The validate at
+# Customer run 2026-10-08: the cascade stripped a column from a blocking model at 22:43:40. The validate at
 # 22:44 still failed, naming a dependent that was already gone. The validate at 22:45 passed, with
 # a byte-identical bundle and nothing changed in between. Reporting the 22:44 result as "still
 # blocked" tells the operator their cascade failed when it worked.
@@ -497,11 +497,11 @@ def test_an_attribute_that_is_not_callable_does_not_count_as_the_method():
 from services.target_cascade import stale_after_apply      # noqa: E402
 
 _ERR = ("Deleted columns have dependents.<br/>- <b>CITY</b></br><ul>"
-        "<li>Respbio Subnational Performance with Komodo </li></ul><br/>")
+        "<li>Alpha Subnational Performance with Vendor </li></ul><br/>")
 
 
 def test_a_complaint_naming_only_what_we_removed_is_the_target_lagging():
-    actions = [{"name": "Respbio Subnational Performance with Komodo"}]
+    actions = [{"name": "Alpha Subnational Performance with Vendor"}]
     assert stale_after_apply([{"error": _ERR}], planned_names(actions)) is True
 
 
@@ -514,7 +514,7 @@ def test_a_mix_is_a_real_block_not_lag():
     # One stale, one genuine. The genuine one decides it.
     other = ("Deleted columns have dependents.<br/>- <b>CITY</b></br><ul>"
              "<li>Somebody Elses Board</li></ul><br/>")
-    actions = [{"name": "Respbio Subnational Performance with Komodo"}]
+    actions = [{"name": "Alpha Subnational Performance with Vendor"}]
     assert stale_after_apply([{"error": _ERR}, {"error": other}],
                              planned_names(actions)) is False
 
@@ -525,13 +525,13 @@ def test_no_problems_at_all_is_success_not_lag():
 
 
 def test_a_different_kind_of_error_is_never_lag():
-    actions = [{"name": "Respbio Subnational Performance with Komodo"}]
+    actions = [{"name": "Alpha Subnational Performance with Vendor"}]
     assert stale_after_apply(
         [{"error": "DataType mismatch for column <b>PATIENT_AGE</b>."}],
         planned_names(actions)) is False
 
 
-# ── two things the GSK run of 2026-10-09 got wrong ───────────────────────────────────────────
+# ── two things the customer run of 2026-10-09 got wrong ───────────────────────────────────────────
 
 def test_an_unreadable_bystander_does_not_refuse_the_whole_cascade():
     """ThoughtSpot's 14544 list is authoritative about what blocks.
@@ -563,63 +563,63 @@ def test_an_unreadable_object_the_platform_DID_name_still_blocks():
 
 
 def test_a_same_named_column_on_another_table_is_not_stripped():
-    """GSK 2026-10-09: dropping dim_customer_guidance::SEGMENT planned a strip of
+    """Customer run 2026-10-09: dropping dim_customer_guidance::SEGMENT planned a strip of
     dim_air_customer_guidance::SEGMENT, a different table the operator never touched."""
     doc = {"model": {"name": "M", "model_tables": [{"name": "t"}], "columns": [
-        {"name": "Segment",     "column_id": "dim_customer_guidance_respbio_br::SEGMENT"},
-        {"name": "Air Segment", "column_id": "dim_air_customer_guidance_respbio_br::SEGMENT"},
-        {"name": "Brand",       "column_id": "fact_subnational_respbio_br::ddd_brand_status"}]}}
+        {"name": "Segment",     "column_id": "dim_customer_guidance_alpha_br::SEGMENT"},
+        {"name": "Air Segment", "column_id": "dim_air_customer_guidance_alpha_br::SEGMENT"},
+        {"name": "Brand",       "column_id": "fact_subnational_alpha_br::ddd_brand_status"}]}}
     import json as _j
     actions, _b = plan_cascade(
         [{"id": "m", "name": "M", "type": "LOGICAL_TABLE"}],
         # the bare spellings scan_names_for_drops produces, plus the qualified truth
-        {"segment", "dim_customer_guidance_respbio_br::segment", "ddd_brand_status"},
+        {"segment", "dim_customer_guidance_alpha_br::segment", "ddd_brand_status"},
         lambda i: _j.dumps(doc), lambda i: [],
-        qualified={"dim_customer_guidance_respbio_br::SEGMENT"})
-    assert actions[0]["removed"] == ["dim_customer_guidance_respbio_br::SEGMENT",
-                                     "fact_subnational_respbio_br::ddd_brand_status"], \
+        qualified={"dim_customer_guidance_alpha_br::SEGMENT"})
+    assert actions[0]["removed"] == ["dim_customer_guidance_alpha_br::SEGMENT",
+                                     "fact_subnational_alpha_br::ddd_brand_status"], \
         "the AIR table's SEGMENT must not be touched"
 
 
 def test_a_bare_column_with_no_table_known_still_matches():
     # ThoughtSpot's error names a column without its table, and that must still work.
     doc = {"model": {"name": "M", "model_tables": [{"name": "t"}], "columns": [
-        {"name": "Brand", "column_id": "fact_subnational_respbio_br::ddd_brand_status"}]}}
+        {"name": "Brand", "column_id": "fact_subnational_alpha_br::ddd_brand_status"}]}}
     import json as _j
     actions, _b = plan_cascade([{"id": "m", "name": "M", "type": "LOGICAL_TABLE"}],
                                {"ddd_brand_status"}, lambda i: _j.dumps(doc), lambda i: [],
                                qualified=set())
-    assert actions[0]["removed"] == ["fact_subnational_respbio_br::ddd_brand_status"]
+    assert actions[0]["removed"] == ["fact_subnational_alpha_br::ddd_brand_status"]
 
 
-# A join key on the target (GSK Source Of Business, 2026-11-06): the fact joins one dim on its
+# A join key on the target (the customer's Bookings Model, 2026-11-06): the fact joins one dim on its
 # own key and two aliases of another dim on a composite key that includes DIAGNOSIS_CATEGORY.
-_F, _D = "fact_sob", "dim_launch"
+_F, _D = "fact_bkg", "dim_launch"
 _ON = "[" + _D + "::M] = [" + _F + "::M] AND [" + _D + "::DIAGNOSIS] = [" + _F + "::DIAGNOSIS_CATEGORY]"
 
 
-def _sob(all_joins_use_key=False):
-    sob_on = ("[dim_sob::D] = [" + _F + "::DIAGNOSIS_CATEGORY]" if all_joins_use_key
-              else "[dim_sob::D] = [" + _F + "::Week_ID]")
-    return json.dumps({"model": {"name": "Source Of Business", "model_tables": [
+def _bkg(all_joins_use_key=False):
+    sob_on = ("[dim_bkg::D] = [" + _F + "::DIAGNOSIS_CATEGORY]" if all_joins_use_key
+              else "[dim_bkg::D] = [" + _F + "::Week_ID]")
+    return json.dumps({"model": {"name": "Bookings Model", "model_tables": [
         {"name": _F},
-        {"name": "dim_sob", "joins": [{"with": _F, "on": sob_on}]},
+        {"name": "dim_bkg", "joins": [{"with": _F, "on": sob_on}]},
         {"name": _D, "alias": _D + " (Monthly)", "joins": [{"with": _F, "on": _ON}]},
         {"name": _D, "alias": _D + " (weekly)", "joins": [{"with": _F, "on": _ON}]}],
         "columns": [
             {"name": "Diagnosis Category", "column_id": _F + "::DIAGNOSIS_CATEGORY"},
-            {"name": "Week", "column_id": "dim_sob::D"},
+            {"name": "Week", "column_id": "dim_bkg::D"},
             {"name": "Launch Month Number", "column_id": _D + " (Monthly)::LAUNCH_MONTH_NUMBER"},
             {"name": "Launch Week Number", "column_id": _D + " (weekly)::LAUNCH_WEEK_NUMBER"}]}})
 
 
 def test_a_join_key_can_be_swept_and_the_plan_says_what_goes_with_it():
-    tml = {"m": _sob(), "a1": _answer("Launch Curve", "Launch Month Number"),
+    tml = {"m": _bkg(), "a1": _answer("Launch Curve", "Launch Month Number"),
            "a2": _answer("Weekly", "Week")}
     deps = {"m": [{"id": "a1", "name": "Launch Curve", "type": "QUESTION_ANSWER_BOOK"},
                   {"id": "a2", "name": "Weekly", "type": "QUESTION_ANSWER_BOOK"}]}
     actions, blocked = plan_cascade(
-        [{"id": "m", "name": "Source Of Business", "type": "LOGICAL_TABLE"}],
+        [{"id": "m", "name": "Bookings Model", "type": "LOGICAL_TABLE"}],
         {"diagnosis_category"}, tml.get, lambda i: deps.get(i, []),
         qualified={_F + "::diagnosis_category"})
     assert blocked == []
@@ -636,16 +636,16 @@ def test_a_join_key_can_be_swept_and_the_plan_says_what_goes_with_it():
 
 
 def test_a_join_key_whose_removal_leaves_no_join_at_all_is_refused():
-    tml = {"m": _sob(all_joins_use_key=True)}
+    tml = {"m": _bkg(all_joins_use_key=True)}
     actions, blocked = plan_cascade(
-        [{"id": "m", "name": "Source Of Business", "type": "LOGICAL_TABLE"}],
+        [{"id": "m", "name": "Bookings Model", "type": "LOGICAL_TABLE"}],
         {"diagnosis_category"}, tml.get, lambda i: [],
         qualified={_F + "::diagnosis_category"})
     assert actions == [] and blocked and "every join" in blocked[0]["reason"]
 
 
 def test_a_dims_own_key_dropped_prunes_the_dim_and_keeps_what_does_not_use_it():
-    """GSK 2026-12-09 (location_id): the dropped column is the dim's OWN join key. The dim has
+    """Customer run 2026-12-09 (location_id): the dropped column is the dim's OWN join key. The dim has
     nothing left to join on, so it is pruned, as the source drop screen does, with its columns;
     an answer on those columns goes and an answer on the fact is kept. This used to be refused."""
     tml = {"m": _join_only(), "a": _answer("By state", "Customer State"),
@@ -924,7 +924,7 @@ def test_a_join_written_with_an_alias_is_matched_to_its_table():
 
 def test_a_bare_column_name_never_plans_a_join():
     """Only ThoughtSpot's table-qualified statement may take a join out: the same bare name on
-    another table is a different column (GSK 2026-10-09)."""
+    another table is a different column (customer run 2026-10-09)."""
     actions, blocked = plan_cascade(
         [{"id": "m", "name": "JK D6 Target Model", "type": "LOGICAL_TABLE"}],
         {"customerid"}, {"m": _join_only()}.get, lambda i: [], qualified=set())
@@ -946,7 +946,7 @@ def test_without_cardinality_a_join_only_column_whose_table_is_cut_off_is_still_
 
 
 def _dims_declared_many_to_one():
-    """GSK's shape (2026-12-10): several tables declare MANY_TO_ONE INTO the
+    """The customer's shape (2026-12-10): several tables declare MANY_TO_ONE INTO the
     bridge from their own end, so by cardinality each of them looks like a fact, the location
     dim included. Its only join is on its own key."""
     j = lambda w, on: {"with": w, "on": on, "type": "INNER", "cardinality": "MANY_TO_ONE"}
@@ -963,7 +963,7 @@ def _dims_declared_many_to_one():
 
 
 def test_a_dim_that_declares_its_only_join_many_to_one_is_still_cut_off():
-    """GSK 2026-12-10: the plan said "1 join goes" and pruned nothing, because the location dim,
+    """Customer run 2026-12-10: the plan said "1 join goes" and pruned nothing, because the location dim,
     on the many side of the join it declares, counted as a fact and its lone part was kept as
     well as the main one. A split model keeps ONE part: the one with the most facts, then the
     most tables. Two parts can never both stay (ThoughtSpot refuses it)."""

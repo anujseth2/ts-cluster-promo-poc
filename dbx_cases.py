@@ -4,7 +4,7 @@ Usage (run from the repo root):
   python dbx_cases.py <catalog> <schema> [table1 table2 ...]   # specific tables
   python dbx_cases.py <catalog> <schema>                       # no tables -> SHOW TABLES, then all
 
-Env: DBX_HOST, DBX_WAREHOUSE, DBX_PAT   (HTTPS_PROXY or TS_PROXY optional, for the GSK box).
+Env: DBX_HOST, DBX_WAREHOUSE, DBX_PAT   (HTTPS_PROXY or TS_PROXY optional, for the customer's machine).
 Writes hive_casing.json = {table: {col_lower: actual_case}} — the true warehouse casing.
 """
 import os

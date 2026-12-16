@@ -1,8 +1,8 @@
-"""Replay: GSK, 2026-11-06 07:32, RespBio (30 files). Real platform text, real table and columns.
+"""Replay: customer run, 2026-11-06 07:32, Alpha (30 files). Real platform text, real table and columns.
 
 Validation took five passes where September runs of the same promotion took one, because the
 columns the target warehouse lacks were not dropped first and ThoughtSpot reports only one missing
-column per table per validation (fact_subnational_patient_features_respbio_br lacks four). The
+column per table per validation (fact_subnational_patient_features_alpha_br lacks four). The
 issue count also included ThoughtSpot's table-level echoes of the blocked columns.
 """
 import json
@@ -11,13 +11,13 @@ from services.import_diagnostics import (
     classify_import_errors, distinct_causes, set_aside_warehouse_missing,
 )
 
-# Verbatim from GSK's logs/validate_raw.jsonl, 07:34:00.
+# Verbatim from the customer's logs/validate_raw.jsonl, 07:34:00.
 TABLE_ECHO = (
     "Unable to import tml due to following errors:<br/>- <b>fact_subnational_patient_bridge_"
-    "respbio_br</b>: Deleted columns have dependents.<br/><br/><b>SOLUTION:</b><br/>Either fix the "
+    "alpha_br</b>: Deleted columns have dependents.<br/><br/><b>SOLUTION:</b><br/>Either fix the "
     "error objects or remove those objects from import and then re-import.<br/>")
 COLUMN_BLOCKED = (
-    "Deleted columns have dependents.<br/>- <b>PATIENT_AGE</b></br><ul><li>OE test - Respbio "
+    "Deleted columns have dependents.<br/>- <b>PATIENT_AGE</b></br><ul><li>OE test - Alpha "
     "Subnational Performance </li></ul><br/><b>SOLUTION:</b><br/>Either replace the deleted "
     "columns, or remove the dependencies.<br/>")
 
@@ -36,12 +36,12 @@ def test_a_table_level_notice_alone_still_counts():
         [{"name": "unknown", "status": "ERROR", "error": TABLE_ECHO}]))) == 1
 
 
-FEATURES = "fact_subnational_patient_features_respbio_br"
+FEATURES = "fact_subnational_patient_features_alpha_br"
 MISSING = ["SUA_PATIENTS", "COPD_PATIENTS", "ASTHMA_COPD_COMORBID", "SUA_BIO_ELIGIBLE"]
 
 
 def _table(cols):
-    return {"edoc": json.dumps({"table": {"name": FEATURES, "db": "gsk", "schema": "respbio",
+    return {"edoc": json.dumps({"table": {"name": FEATURES, "db": "cdw", "schema": "alpha",
             "db_table": FEATURES, "columns": [{"name": c, "db_column_name": c} for c in cols]}})}
 
 

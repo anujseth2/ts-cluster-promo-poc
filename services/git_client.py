@@ -29,8 +29,8 @@ class GitClient:
         failure modes that both surface as 422 "Update is not a fast forward": a stale dev
         read right after a reset, and divergence after a prior PR was squash-merged into main.
 
-        files keys look like:  models/vbu_sales_v.model.tml
-        Written to git as:     vbu/models/vbu_sales_v.model.tml
+        files keys look like:  models/sales_v.model.tml
+        Written to git as:     sales/models/sales_v.model.tml
         """
         commit_message = message or f"chore: export TML for team {team}"
         base_commit    = self._repo.get_branch(self.MAIN_BRANCH).commit  # fresh main tip

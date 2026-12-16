@@ -3,29 +3,29 @@ import json
 
 from services import joins as jn
 
-# GSK's Source Of Business shape, cut down: a fact joined to two aliases of one dim on a composite
+# The customer's Bookings Model shape, cut down: a fact joined to two aliases of one dim on a composite
 # key that includes DIAGNOSIS_CATEGORY, plus a dim joined on other columns.
-FACT, DIM = "fact_sob_weekly_monthly_sbu", "dim_launch_date_alignment_sob"
+FACT, DIM = "fact_bkg_weekly_monthly_sbu", "dim_launch_date_alignment_bkg"
 ON = ("[" + DIM + "::{k}] = [" + FACT + "::{k}] AND [" + DIM + "::DIAGNOSIS] = ["
       + FACT + "::DIAGNOSIS_CATEGORY]")
-MODEL = {"model": {"name": "Source Of Business", "model_tables": [
+MODEL = {"model": {"name": "Bookings Model", "model_tables": [
     {"name": FACT},
-    {"name": "dim_sob", "alias": "dim_sob (weekly)",
-     "joins": [{"with": FACT, "on": "[dim_sob::Date_ID] = [" + FACT + "::Week_ID]"}]},
+    {"name": "dim_bkg", "alias": "dim_bkg (weekly)",
+     "joins": [{"with": FACT, "on": "[dim_bkg::Date_ID] = [" + FACT + "::Week_ID]"}]},
     {"name": DIM, "alias": DIM + " (Monthly)", "joins": [{"with": FACT, "on": ON.format(k="Month_ID")}]},
     {"name": DIM, "alias": DIM + " (weekly)", "joins": [{"with": FACT, "on": ON.format(k="Week_ID")}]},
 ], "columns": [
     {"name": "Diagnosis Category", "column_id": FACT + "::DIAGNOSIS_CATEGORY"},
     {"name": "Launch Month Number", "column_id": DIM + " (Monthly)::LAUNCH_MONTH_NUMBER"},
     {"name": "Launch Week Number", "column_id": DIM + " (weekly)::LAUNCH_WEEK_NUMBER"},
-    {"name": "Week", "column_id": "dim_sob (weekly)::Date_ID"},
+    {"name": "Week", "column_id": "dim_bkg (weekly)::Date_ID"},
 ]}}
 ITEMS = [{"edoc": json.dumps(MODEL)}]
 
 
 def test_generated_join_names_are_recognised_in_either_direction():
     names = [FACT + "_to_" + DIM + "_WipoHWB", FACT + "_to_" + DIM + "_s6GEJGn",
-             "Source Of Business", DIM + "_to_" + FACT + "_IsUlmmh"]
+             "Bookings Model", DIM + "_to_" + FACT + "_IsUlmmh"]
     m = jn.match_join_names(names, [MODEL], column="DIAGNOSIS_CATEGORY")
     assert set(m) == {names[0], names[1], names[3]}           # the model itself is not a join
     assert {j["from"] for j in m[names[0]]} == {DIM + " (Monthly)", DIM + " (weekly)"}
@@ -44,7 +44,7 @@ def test_table_level_joins_match_on_their_own_name():
 
 def test_dropping_a_join_key_names_the_joins_and_what_is_cut_off():
     (imp,) = jn.join_key_impact(ITEMS, {FACT + "::DIAGNOSIS_CATEGORY"})
-    assert imp["model"] == "Source Of Business"
+    assert imp["model"] == "Bookings Model"
     assert len(imp["joins"]) == 2
     assert imp["cut_off"] == [DIM + " (Monthly)", DIM + " (weekly)"]
     assert imp["lost_columns"] == ["Launch Month Number", "Launch Week Number"]
@@ -75,10 +75,10 @@ def test_a_join_that_still_leaves_a_path_cuts_nothing_off():
 def test_the_block_explanation_says_what_is_true_for_each_case():
     j = [{"from": DIM + " (Monthly)", "with": FACT}, {"from": DIM + " (weekly)", "with": FACT}]
     names = ["a_to_b_WipoHWB", "a_to_b_s6GEJGn"]
-    s = jn.describe_join_block("DIAGNOSIS_CATEGORY", "Source Of Business", names, j, False, False)
-    assert "are joins in **Source Of Business**" in s and "no longer joins on it" in s
+    s = jn.describe_join_block("DIAGNOSIS_CATEGORY", "Bookings Model", names, j, False, False)
+    assert "are joins in **Bookings Model**" in s and "no longer joins on it" in s
     assert "source table" in s
-    s = jn.describe_join_block("DIAGNOSIS_CATEGORY", "Source Of Business", names[:1], j[:1], None, True)
+    s = jn.describe_join_block("DIAGNOSIS_CATEGORY", "Bookings Model", names[:1], j[:1], None, True)
     assert "is a join" in s and "isn't in this promotion" in s and "This run is dropping" in s
 
 

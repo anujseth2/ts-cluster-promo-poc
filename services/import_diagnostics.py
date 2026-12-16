@@ -52,15 +52,15 @@ _LI = re.compile(r"<li>(.*?)</li>", re.I | re.S)
 _VIZ_ERR = re.compile(r"Visualization\s*<b>\s*(.*?)\s*</b>\s*has following errors", re.I | re.S)
 _FORMULA = re.compile(r"Formula:\s*([^,<]+)", re.I)
 # "Unable to create model column(s). These column_id/formula_id values are incorrect:<br/>
-#  fact_subnational_patient_bridge_respbio_br::PATIENT_AGE"
+#  fact_subnational_patient_bridge_alpha_br::PATIENT_AGE"
 # A model column whose underlying table column never got created. Always a CONSEQUENCE of the
-# table's own failure (GSK 2026-09-11: PATIENT_AGE failed its type check, so the model referencing
+# table's own failure (customer run 2026-09-11: PATIENT_AGE failed its type check, so the model referencing
 # it failed too). The header carries no object name, so this used to land in "other" as an
 # unactionable "unknown" — while the body names the culprit precisely, as table::column.
 _MODEL_COL_BAD = re.compile(r"Unable to create model column\(s\).*?column_id/formula_id values are "
                             r"incorrect\s*:?(.*)$", re.I | re.S)
 # "Formula addition failed. Formula: test_promotion_tool, Error: Search did not find
-#  "fact_subnational_patient_features_respbio_br::SUA_PATIENTS" in your data or metadata."
+#  "fact_subnational_patient_features_alpha_br::SUA_PATIENTS" in your data or metadata."
 # A formula whose expression references a column that is no longer in the promotion (usually one
 # the operator dropped). Names both halves, so say which formula and which column rather than
 # dumping it in "other". Distinct from dangling_ref, which is formula-references-formula.
@@ -70,7 +70,7 @@ _FORMULA_BAD_REF = re.compile(
 _SCOPED_REF = re.compile(r"([A-Za-z0-9_\-. ]+?)\s*::\s*([A-Za-z0-9_\-. ]+)")
 # "One or more tables have been added to the model without selecting any of their columns. … select
 #  at least one column or formula from each of the following tables or remove them from the canvas:
-#  <br/><li>dim_territory_bridge_lupus</li>"
+#  <br/><li>dim_territory_bridge_beta</li>"
 # A model table left on the canvas with none of its columns surfaced — usually the tail end of a
 # drop cascade. ThoughtSpot refuses the model, because such a table can produce unintended cross
 # joins between facts.
@@ -104,7 +104,7 @@ _AUTHZ_OBJECTS = re.compile(
     r"AUTHORIZATION_FAILURE.*?No permission to update objects\s*:\s*(\{.*?\})", re.I | re.S)
 # "Model/Worksheet columns have invalid properties.<br/><ul><li><b>tbl::DAY_DATE_FIELD</b>
 #  <ul><li>calendar</li></ul></li></ul>SOLUTION: ..."
-# The verbatim GSK message ends "SOLUTION: Use one of the valid properties", so the platform is
+# The verbatim customer message ends "SOLUTION: Use one of the valid properties", so the platform is
 # rejecting the property NAME on a model column, not reporting a missing object. Seen with
 # `calendar` on DAY_DATE_FIELD: the source emits it, the target's TML schema has no slot for it.
 # The body names the column AND the property; matching only the stable leading sentence keeps this
@@ -118,7 +118,7 @@ def _clean(msg: str) -> str:
 
     List markup matters: the "tables without selected columns" error carries the table names inside
     <li>…</li>, and without this they render to the operator as the literal text
-    "<li>dim_territory_bridge_lupus</li>" (seen on screen, GSK 2026-09-11)."""
+    "<li>dim_territory_bridge_beta</li>" (seen on screen, customer run 2026-09-11)."""
     s = str(msg or "")
     for br in ("<br/>", "<br />", "<br>", "</br>", "</li>", "</ul>", "</ol>"):
         s = s.replace(br, "\n")
@@ -233,7 +233,7 @@ def classify_import_errors(results):
             # Format B: "Deleted columns have dependents.<br/>- <b>COLUMN</b><ul><li>DEP</li>…</ul>"
             # — names the deleted COLUMN and its dependent object(s). Far more actionable. One
             # message can carry several columns, each its own "- <b>COL</b>…<ul>…</ul>" block after
-            # the one header; reading only the first hid the rest (GSK 2026-11-06: Diagnosis was
+            # the one header; reading only the first hid the rest (customer run 2026-11-06: Diagnosis was
             # shown and DIAGNOSIS_CATEGORY, with the two joins blocking it, was not).
             _hdr = re.search(r"Deleted columns have dependents\.\s*<br/?>", msg)
             for m in re.finditer(
@@ -439,7 +439,7 @@ def distinct_causes(findings):
                 if f.get("kind") == "drop_blocked_by_dependents" and f.get("columns")}
     # The column-level form usually arrives named "unknown", so its table can't be matched to the
     # table-level notice. When ThoughtSpot has named any blocked column, the table-level notices
-    # are echoes of those columns, not problems of their own (GSK 2026-11-06: four of them counted
+    # are echoes of those columns, not problems of their own (customer run 2026-11-06: four of them counted
     # as four extra issues on top of the three columns actually blocked).
     any_detailed = bool(detailed)
     seen = {}
@@ -499,8 +499,8 @@ def joined_tables(node) -> set:
     """Lowercased names of the tables in a model that at least one join touches, from either end.
 
     A join can be declared on either table, and it names its other end by that entry's alias when
-    it has one. ThoughtSpot exports both shapes (verified on ps-internal 2026-12-07): GSK's Source
-    Of Business declares its joins on the aliases, and a model whose fact declares them names the
+    it has one. ThoughtSpot exports both shapes (verified on ps-internal 2026-12-07): the customer's Bookings
+    Model declares its joins on the aliases, and a model whose fact declares them names the
     aliases in `with` ("jk_franchise (east)"), so a table is looked up by alias as well as name.
     A table counts as joined when ANY of its entries is, since pruning works on the whole table
     and would take a still-joined alias with it."""
@@ -537,7 +537,7 @@ def fact_entries(node) -> set:
     """Lowercased ids (alias, else name) of a model's fact tables: on the many side of a join and
     on the one side of none. Read from join cardinality, which ThoughtSpot writes on every join it
     exports from whichever end declares it (verified on ps-internal 2026-12-07: a fact declaring
-    MANY_TO_ONE to its dims, and GSK's Source Of Business, where each dim declares ONE_TO_MANY to
+    MANY_TO_ONE to its dims, and the customer's Bookings Model, where each dim declares ONE_TO_MANY to
     the fact). Empty when no join gives a direction (ONE_TO_ONE, MANY_TO_MANY, or none written)."""
     many, one = set(), set()
     for mt in node.get("model_tables") or []:
@@ -608,7 +608,7 @@ def _reachable(node, facts) -> set:
 def main_part(parts, facts):
     """The ONE part of a split model that stays: the one holding the most facts, then the one with
     the most tables. Two parts can never both stay, since ThoughtSpot refuses a model of two
-    separately joined groups. Keeping every part that held a "fact" kept a GSK location dim
+    separately joined groups. Keeping every part that held a "fact" kept a customer's location dim
     (2026-12-10): it declares its only join MANY_TO_ONE from its own end, so by
     cardinality it is a fact too, and a drop of its own key pruned nothing. A real fact left on
     its own still wins over a part with no fact (the 2026-12-07 rule). None when no part holds a
@@ -664,9 +664,9 @@ def cut_off_aliases(node, fact_ids) -> dict:
     """{alias id: table name} for the aliases left with no join to the model's fact while another
     entry of the same table is still reached. The table-level checks pass over these, since the
     table as a whole is still joined, and pruning the TABLE would take the reached alias with it.
-    GSK 2026-12-09: leaving out dim_launch_date_alignment_sob.week_id removed the join of its
+    Customer run 2026-12-09: leaving out dim_launch_date_alignment_bkg.week_id removed the join of its
     `(weekly)` alias only; `(Monthly)` stayed joined, so nothing was pruned, the `(weekly)` alias sat
-    in Source Of Business with no join and ThoughtSpot refused the model ("Schema validation
+    in Bookings Model with no join and ThoughtSpot refused the model ("Schema validation
     failed")."""
     ents = _entries(node)
     if len(ents) <= 1:
@@ -971,7 +971,7 @@ def set_aside_warehouse_missing(items, cdw_map, connection=""):
     """For the validation probe: take every column the target warehouse verifiably lacks out of a
     COPY before the first validation, with whatever that empties or cuts off. ThoughtSpot reports
     one missing column per table per validation, so a table missing four columns otherwise costs
-    four rounds (GSK RespBio 2026-11-06: five passes where the same set, dropped first, took one).
+    four rounds (customer run 2026-11-06: five passes where the same set, dropped first, took one).
     Verified columns only: a guess from modeled columns could set aside one that is really there.
     Returns (new_items, findings), findings in the same shape validation produces."""
     found = [f for f in warehouse_missing_findings(items, cdw_map or {}, connection=connection)
@@ -1686,7 +1686,7 @@ _WH_TO_TS_TYPE = {
     "date": "DATE",
     "timestamp": "DATE_TIME", "timestamp_ntz": "DATE_TIME", "datetime": "DATE_TIME",
     # TS TOKENS round-trip to themselves. Not every type source hands back a raw warehouse string:
-    # the connection/search COLUMN path reports the connection's own token (GSK's PATIENT_AGE reads
+    # the connection/search COLUMN path reports the connection's own token (the customer's PATIENT_AGE reads
     # as INT64, not bigint) and the modeled fallback reads TML data_type. Without these the mapping
     # returns "" for those sources, and a caller that compares tokens would silently stop flagging.
     "int32": "INT32", "int64": "INT64", "int16": "INT32", "date_time": "DATE_TIME",
@@ -1709,7 +1709,7 @@ _TYPE_FAMILY = {
 
 # Storage CLASS — the granularity at which ThoughtSpot actually rejects a type.
 #
-# Evidence, from every hard 14536 in ~2 months of real GSK runs (tests/corpus): BOOL vs non-bool,
+# Evidence, from every hard 14536 in ~2 months of real customer runs (tests/corpus): BOOL vs non-bool,
 # VARCHAR vs number (x5), and DOUBLE vs INT64 (PATIENT_AGE). Not one failure was an INTEGER WIDTH
 # difference — int vs bigint, INT32 vs INT64 — in any run.
 #
@@ -1779,8 +1779,8 @@ def warehouse_type_findings(items, type_map, connection=""):
     column absent from the map, is skipped.
 
     Compare on the TOKEN, not the coarse FAMILY. Family compare was too loose: DOUBLE vs bigint
-    are both "num", so it stayed silent on a real hard failure — GSK 2026-09-11, PATIENT_AGE:
-    "DataType DOUBLE does not match CDW DataType ... fact_subnational_patient_bridge_respbio_br.
+    are both "num", so it stayed silent on a real hard failure — customer run 2026-09-11, PATIENT_AGE:
+    "DataType DOUBLE does not match CDW DataType ... fact_subnational_patient_bridge_alpha_br.
     PATIENT_AGE", which killed the table and cascaded into the model that used it, while the drift
     table rendered EMPTY. Token compare still absorbs the false positive family compare was added
     for: Databricks `int` and TML `INT32` both normalise to INT32, so INT-vs-INT32 stays quiet."""
@@ -2092,7 +2092,7 @@ def restore_unneeded_type_changes(items, source_items):
 
     Compares the bundle against the RAW SOURCE TML. A column whose type differs from the source
     but stays in the same storage CLASS (int / float / str / bool / date) was rewritten for no
-    reason the platform cares about — INT64 to INT32 being the case that reached GSK — so the
+    reason the platform cares about — INT64 to INT32 being the case that reached the customer — so the
     source's own type is restored. A difference that crosses a class (VARCHAR to INT64) is a
     deliberate realignment and is left alone.
 
@@ -2262,8 +2262,8 @@ def _refs_table_prefix(obj, table_targets):
 def _aliases_of(docs, table_targets):
     """The aliases a model gives the target tables. A model that uses a table twice names each
     copy by its alias, and its columns, joins and formulas refer to `[alias::col]`, never to the
-    table name, so a table drop has to treat every alias as the table. (GSK 2026-11-06: pruning
-    dim_launch_date_alignment_sob left `dim_launch_date_alignment_sob (Monthly)::LAUNCH_MONTH_NUMBER`
+    table name, so a table drop has to treat every alias as the table. (customer run 2026-11-06: pruning
+    dim_launch_date_alignment_bkg left `dim_launch_date_alignment_bkg (Monthly)::LAUNCH_MONTH_NUMBER`
     behind, and ThoughtSpot refused the model with 14547.)"""
     out = set()
     for doc in docs:
@@ -2315,7 +2315,7 @@ def _surfaces_dropped_formula(col, dropped_fids, dropped_fnames):
     a matching `name`. drop_columns() has always handled all three; drop_tables() checked only
     `formula_id`, so pruning a whole table removed the formula and left its column behind pointing
     at nothing. ThoughtSpot reports that as "Unable to create model column(s). These column_id/
-    formula_id values are incorrect" — the same shape as the GSK failure — or as an opaque schema
+    formula_id values are incorrect" — the same shape as the customer failure — or as an opaque schema
     validation error. Found by the property suite, not in the field."""
     fid = (col.get("formula_id", "") or "").strip().lower()
     if fid and fid in dropped_fids:

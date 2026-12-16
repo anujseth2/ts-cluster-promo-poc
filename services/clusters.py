@@ -1,6 +1,6 @@
 """Which clusters the tool knows, and which way content may move between them.
 
-GSK has three clusters and promotes in more than one direction: dev to prod normally, dev to test to
+A customer may have three clusters and promote in more than one direction: dev to prod normally, dev to test to
 try a release, test to dev, and prod to dev to recover a change made in prod. Test and prod must
 never touch each other. So the clusters are named once in .env and the operator picks a direction:
 

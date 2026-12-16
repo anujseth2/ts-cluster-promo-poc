@@ -5,7 +5,7 @@ Dropping a join key splits a model in two. Before this, every table left with no
 dim, pre-ticked, and pruned with it: the model lost everything. The part to keep is the one holding
 the fact, read from join cardinality, which ThoughtSpot writes on every join it exports from
 whichever end declares it (ps-internal 2026-12-07: the fact declaring MANY_TO_ONE to its dims, and
-GSK's Source Of Business, where each dim declares ONE_TO_MANY to the fact).
+The customer's Bookings Model, where each dim declares ONE_TO_MANY to the fact).
 """
 import json
 
@@ -41,7 +41,7 @@ TABLES = [_table("jk_sales", "customerID", "franchiseID", "totalPrice"),
 # The fact declares the join (the shape the cluster exported for "JK Fact-side Model").
 FACT_SIDE = [_model([{"name": "jk_sales", "joins": [_m2o(CUST_ON, "jk_customers")]},
                      {"name": "jk_customers"}], COLS)] + TABLES
-# The dim declares it (GSK Source Of Business).
+# The dim declares it (the customer's Bookings Model).
 DIM_SIDE = [_model([{"name": "jk_sales"},
                     {"name": "jk_customers", "joins": [_o2m(CUST_ON, "jk_sales")]}], COLS)] + TABLES
 

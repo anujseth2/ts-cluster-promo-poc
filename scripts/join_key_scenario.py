@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build (or tear down) the join-key test scenario on ps-internal, in GSK's Source Of Business shape.
+"""Build (or tear down) the join-key test scenario on ps-internal, in the customer's Bookings Model shape.
 
 A fact (`jk_sales`, samples.bakehouse.sales_transactions) joins one dim on its own key
 (`jk_customers` on customerID) and two aliases of another dim (`jk_franchise (east)` and

@@ -1,7 +1,7 @@
 name: tests
 
 # Runs the whole suite on every pull request, on every push to main and to a release branch, and
-# on demand. Windows is in the matrix because GSK runs the tool on a Windows box (Python 3.12);
+# on demand. Windows is in the matrix because the customer runs the tool on a Windows box (Python 3.12);
 # Python 3.9 is the oldest version the tool supports. Ubuntu is pinned to 24.04 because
 # ubuntu-latest (26.04) has no Python 3.9 build.
 on:

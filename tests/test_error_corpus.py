@@ -4,7 +4,7 @@ tests/corpus/validate_errors.jsonl holds every distinct failure message the tool
 received from a cluster (captured live in logs/validate_runs.jsonl, deduped, oldest first). It is
 the honest measure of how much of what the platform says we can act on: a message that classifies
 as "other" is a message the reviewer sees as an unactionable "unknown" on screen, which is exactly
-how the GSK 2026-09-11 demo broke.
+how the customer demo of 2026-09-11 broke.
 
 Two rules keep this useful rather than decorative:
 

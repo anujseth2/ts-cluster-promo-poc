@@ -315,7 +315,7 @@ generations `_gen_<base>`.
 
 Nothing to migrate. `config/choices.local.json` keeps its format. `logs/target_deletes.jsonl`
 fills its existing `snapshot` field, and `logs/apply_detail.jsonl` gains a new tag. Both are append-only, and
-nothing in the repo reads them back. Rollback is reverting the branch. GSK only gets this through
+nothing in the repo reads them back. Rollback is reverting the branch. The customer only gets this through
 a tagged release after the live run (task group 7).
 
 ## Open Questions
