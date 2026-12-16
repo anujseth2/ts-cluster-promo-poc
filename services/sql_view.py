@@ -376,16 +376,20 @@ def output_columns(sql: str, read: Optional[Callable[[int], Optional[Dict[str, s
     `read(index)` gives a source table's columns as {lower: actual} (None when unknown); the index
     is the one `sources` reports. Returns
       {"outputs": {lower: as returned}, "missing": {output lower: "table.column"},
-       "complete": bool, "untraced": [why]}
+       "complete": bool, "untraced": [why], "checked": bool, "unchecked": [why]}
     An aliased item or a named column comes back as written; a `*` in the table's own casing. A
     named column its table lacks is in "missing" (the query fails on it), not in "outputs".
     "complete" is False when an item's name or a `*`'s table couldn't be worked out: then a
-    declared column absent from "outputs" may still be returned, so it can't be called missing."""
+    declared column absent from "outputs" may still be returned, so it can't be called missing.
+    "checked" is True only when every column and `*` came from a table that was read, so every
+    name in "outputs" is known to exist there. A named column from a table that wasn't read still
+    has a known name (it's in "outputs"), but nothing says the table has it: it's in "unchecked"."""
     sc = _scan(sql)
     read = read or (lambda _i: None)
-    outputs, missing, untraced = {}, {}, []
+    outputs, missing, untraced, unchecked = {}, {}, [], []
     if sc["main"] is None:
-        return {"outputs": {}, "missing": {}, "complete": False, "untraced": ["no SELECT found"]}
+        return {"outputs": {}, "missing": {}, "complete": False, "untraced": ["no SELECT found"],
+                "checked": False, "unchecked": ["no SELECT found"]}
     for it in _items(sc):
         if it["kind"] == "expr":
             if it["output"]:
@@ -409,8 +413,13 @@ def output_columns(sql: str, read: Optional[Callable[[int], Optional[Dict[str, s
             missing[it["output"].lower()] = f"{_text(sc['refs'][ix]['parts'])}.{it['column']}"
         else:
             outputs[it["output"].lower()] = it["output"]
+            if cols is None:
+                label = ".".join(it["qual"] + [it["column"]])
+                unchecked.append(f"{label} (its table "
+                                 + ("can't be told)" if ix is None else "couldn't be read)"))
+    unchecked = untraced + unchecked
     return {"outputs": outputs, "missing": missing, "complete": not untraced,
-            "untraced": untraced}
+            "untraced": untraced, "checked": not unchecked, "unchecked": unchecked}
 
 
 # ── taking a column out ───────────────────────────────────────────────────────────────────────

@@ -178,3 +178,61 @@ def test_thoughtspots_sql_view_errors_are_classified():
 def test_reconcile_looks_sql_views_up_as_tables():
     from services.reconcile import _TYPE_META
     assert _TYPE_META["SQL View"] == "LOGICAL_TABLE"
+
+
+# ── a failed view query: which view, and the database's own reason ───────────────────────────
+# Shape of ThoughtSpot's VALIDATE_ONLY message when a SQL View's query fails on Databricks
+# (captured live on ps-internal, stack trace shortened). The header carries no name.
+_FAILED = ("SQL query execution failed: {sql}. Error: Error Code: QUERY_EXECUTION_FAILED Incident "
+           "Id: 6a4d6a02\nError Message: Operation failed with error: [no error details from "
+           "server] for statement [01f1f93e], with response [TGetOperationStatusResp(status:"
+           "TStatus(statusCode:SUCCESS_STATUS), operationState:ERROR_STATE, sqlState:42P01, "
+           "errorCode:0, errorMessage:org.apache.hive.service.cli.HiveSQLException: Error running "
+           "query: [TABLE_OR_VIEW_NOT_FOUND] org.apache.spark.sql.catalyst."
+           "ExtendedAnalysisException: [TABLE_OR_VIEW_NOT_FOUND] The table or view `w`.`gone`."
+           "`peer_txn` cannot be found. Verify the spelling and correctness of the schema and "
+           "catalog.\nSearch path: [`system`.`session`, `w`.`default`].\nIf you did not qualify "
+           "the name with a schema, verify the current_schema() output, or qualify the name with "
+           "the correct schema and catalog.\nTo tolerate the error on drop use DROP VIEW IF EXISTS "
+           "or DROP TABLE IF EXISTS. SQLSTATE: 42P01; line 3 pos 5\n\tat org.apache.spark.sql.hive."
+           "thriftserver.HiveThriftServerErrors$.runningQueryError(HiveThriftServerErrors.scala:57)"
+           "\n\tat scala.runtime.java8.JFunction0$mcV$sp.apply(JFunction0$mcV$sp.scala:18)")
+_PAIR_A = ("SELECT a.TXN_KEY, a.REGION, b.AMT AS Paired_Amt\nFROM w.gone.peer_txn a\n"
+           "JOIN w.gone.peer_txn b ON a.TXN_KEY = b.TXN_KEY")
+_PAIR_B = "SELECT TXN_KEY, AMT\nFROM w.gone.peer_txn"
+
+
+def test_a_failed_query_is_traced_to_its_view_by_its_sql():
+    from services.import_diagnostics import sql_view_for_failure
+    views = {"pair A": _PAIR_A, "pair B": _PAIR_B}
+    assert sql_view_for_failure(_FAILED.format(sql=_PAIR_A), views) == "pair A"
+    assert sql_view_for_failure(_FAILED.format(sql=_PAIR_B), views) == "pair B"
+    # ThoughtSpot re-spacing the SQL doesn't matter
+    assert sql_view_for_failure(_FAILED.format(sql=" ".join(_PAIR_B.split())), views) == "pair B"
+    # no SQL in the message, or two views with the same SQL: no guess
+    assert sql_view_for_failure("SQL query execution failed", views) is None
+    assert sql_view_for_failure(_FAILED.format(sql=_PAIR_B), {"x": _PAIR_B, "y": _PAIR_B}) is None
+
+
+def test_a_failed_query_shows_the_databases_reason_without_the_stack_trace():
+    from services.import_diagnostics import sql_failure_reason
+    out = sql_failure_reason(_FAILED.format(sql=_PAIR_A))
+    assert out == ("[TABLE_OR_VIEW_NOT_FOUND] The table or view `w`.`gone`.`peer_txn` cannot be "
+                   "found. Verify the spelling and correctness of the schema and catalog.\n"
+                   "SQLSTATE: 42P01; line 3 pos 5")
+    # a message in another shape keeps its text, up to the first stack frame
+    assert sql_failure_reason("SQL query execution failed: x. Boom\n\tat a.b.C.d(C.java:1)") == (
+        "SQL query execution failed: x. Boom")
+
+
+def test_columns_from_an_unread_table_are_named_but_not_checked():
+    from services.sql_view import output_columns
+    sql = "SELECT a.TXN_KEY, b.AMT AS Paired_Amt FROM c.s.t a JOIN c.s.t b ON a.TXN_KEY = b.TXN_KEY"
+    unread = output_columns(sql, lambda ix: None)
+    assert unread["complete"] and not unread["checked"]
+    assert set(unread["outputs"]) == {"txn_key", "paired_amt"}
+    assert len(unread["unchecked"]) == 2
+    read = output_columns(sql, lambda ix: {"txn_key": "txn_key", "amt": "amt"})
+    assert read["complete"] and read["checked"] and read["unchecked"] == []
+    star = output_columns("SELECT p.* FROM c.s.t p", lambda ix: None)
+    assert not star["complete"] and not star["checked"]

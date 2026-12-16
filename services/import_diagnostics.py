@@ -985,6 +985,74 @@ def set_aside_warehouse_missing(items, cdw_map, connection=""):
     return out, found
 
 
+# ── a SQL View's failed query: which view, and why ────────────────────────────────────────────
+# ThoughtSpot's message is "SQL query execution failed: <the view's SQL>. Error: Error Code: ...
+# Error Message: ..." where the last part is the warehouse driver's whole response, Java stack
+# trace included. The validate header usually carries no name, so the SQL is what tells the views
+# apart, and the database's own sentence is the part a person needs.
+_SQLV_FAILED_SQL = re.compile(r"SQL query execution failed:\s*(.*?)\.\s*Error:\s*Error Code:",
+                              re.I | re.S)
+_BR = re.compile(r"<br\s*/?>", re.I)
+_JAVA_CLASS = re.compile(r"(?:[a-z_][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error):\s*")
+_STACK_FRAME = re.compile(r"\s*\n\s*at [\w$.<>]+\(|\s*\tat [\w$.<>]+\(")
+_DBX_HINTS = (re.compile(r"Search path: \[.*?\]\.\s*", re.S),
+              re.compile(r"If you did not qualify the name.*?catalog\.\s*", re.S),
+              re.compile(r"To tolerate the error on drop use DROP VIEW IF EXISTS or DROP TABLE "
+                         r"IF EXISTS\.\s*"))
+_RESP_TAIL = re.compile(r",\s*(?:taskStatus|operationStarted|operationCompleted|displayMessage|"
+                        r"diagnosticInfo|errorDetailsJson)\b.*", re.S)
+
+
+def _squash_sql(sql: str) -> str:
+    """SQL with every space and line break gone, lowercased: the same query compares equal
+    however ThoughtSpot re-spaced it in the message."""
+    import html as _html
+    return re.sub(r"\s+", "", _html.unescape(_BR.sub(" ", str(sql or "")))).rstrip(";").lower()
+
+
+def sql_view_for_failure(msg: str, views: Dict[str, str]):
+    """The name of the view in `views` ({name: SQL as it shipped}) whose query `msg` reports as
+    failed, or None when the message carries no SQL or no single view matches it. An exact match
+    wins; otherwise the view sharing the longest opening with the reported SQL, when that is
+    unique and long enough not to be a common "SELECT" prefix."""
+    m = _SQLV_FAILED_SQL.search(str(msg or ""))
+    if not m or not views:
+        return None
+    got = _squash_sql(m.group(1))
+    exact = [n for n, q in views.items() if q and _squash_sql(q) == got]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    scores = []
+    for n, q in views.items():
+        want = _squash_sql(q)
+        k = 0
+        while k < min(len(want), len(got)) and want[k] == got[k]:
+            k += 1
+        scores.append((k, n))
+    scores.sort(reverse=True)
+    if not scores or scores[0][0] < 40 or (len(scores) > 1 and scores[1][0] == scores[0][0]):
+        return None
+    return scores[0][1]
+
+
+def sql_failure_reason(msg: str) -> str:
+    """The warehouse's own reason a view's query failed, without the SQL, the driver's response
+    wrapper, Java class names, Databricks' generic hints or the stack trace. Falls back to the
+    message up to its first stack frame when it isn't in the shape above."""
+    s = _BR.sub("\n", str(msg or ""))
+    m = (re.search(r"errorMessage:(.*)", s, re.S) or re.search(r"Error Message:(.*)", s, re.S))
+    tail = m.group(1) if m else s
+    tail = _STACK_FRAME.split(tail, 1)[0]
+    tail = _JAVA_CLASS.sub("", tail)
+    tail = re.sub(r"Error running query:\s*", "", tail)
+    tail = re.sub(r"(\[[A-Z_][A-Z0-9_.]*\])\s*\1", r"\1", tail)
+    for _h in _DBX_HINTS:
+        tail = _h.sub("", tail)
+    tail = _RESP_TAIL.sub("", tail).strip().rstrip("])").strip()
+    lines = [ln.rstrip() for ln in tail.splitlines() if ln.strip()]
+    return "\n".join(lines) or _STACK_FRAME.split(s, 1)[0].strip()
+
+
 def warehouse_missing_findings(items, cdw_map, fallback_map=None, connection=""):
     """Enumerate EVERY promoted table column absent from the target warehouse, UP FRONT.
 

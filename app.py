@@ -43,7 +43,7 @@ from services.import_diagnostics import (
     blocking, warnings_only, is_blocking_result, drop_column_properties,
     distinct_causes, rejected_for_others, warehouse_case_findings, recased_columns,
     column_roles, measure_note, converted_measures,
-    all_or_none_outcome, NOT_IMPORTED,
+    all_or_none_outcome, NOT_IMPORTED, sql_view_for_failure, sql_failure_reason,
 )
 from services.target_cascade import (
     plan_tree, subtree_actions, tree_lines,
@@ -1205,9 +1205,14 @@ def _render_sql_views(items) -> None:
                    f"`{_declared.get(o) or o}` in the missing columns below, or give the view its "
                    "own SQL." for o, c in (note.get("missing") or {}).items()
                    if not has_override and names_output(tgt_sql, o)]
-        if note.get("read") and note.get("untraced"):
-            checked = ("Columns not checked against the target: "
-                       + "; ".join(note["untraced"]) + ". Validation still checks them.")
+        if note.get("read") and note.get("errors"):
+            checked = ("Columns not checked against the target: the table(s) its query reads "
+                       "couldn't be read there (above). Validation still checks them.")
+        elif note.get("read") and (note.get("untraced") or not note.get("checked", True)):
+            _why = note.get("unchecked") or note.get("untraced") or []
+            checked = ("Columns not checked against the target: " + "; ".join(_why[:5])
+                       + (f"; and {len(_why) - 5} more" if len(_why) > 5 else "")
+                       + ". Validation still checks them.")
         elif note.get("read"):
             checked = "Columns checked against what the query returns on the target."
         else:
@@ -1221,8 +1226,9 @@ def _render_sql_views(items) -> None:
                 st.info("Ships the team's own SQL for the target (below), not the rewritten "
                         "source query.")
             elif changes:
-                st.markdown("**Rewritten:** " + "; ".join(f"`{c['from']}` → `{c['to']}`"
-                                                          for c in changes))
+                # Once per mapping: a self-join names the same table twice.
+                st.markdown("**Rewritten:** " + "; ".join(dict.fromkeys(
+                    f"`{c['from']}` → `{c['to']}`" for c in changes)))
             else:
                 st.markdown("**Rewritten:** nothing (the mapping leaves its catalogs and "
                             "schemas as they are).")
@@ -1795,29 +1801,46 @@ def _prepare_bundle():
                 _vk = _v["name"].strip().lower()
                 _tsql = (_sqlv_over.get(_vk)
                          or rewrite_locations(_v.get("sql_query") or "", _lmap, _dbm, _scm)[0])
-                _note = {"untraced": [], "missing": {}, "read": False, "errors": []}
+                _note = {"untraced": [], "missing": {}, "read": False, "errors": [],
+                         "checked": False, "unchecked": []}
                 if _dbx_host and _dbx_wh and _dbx_tok:
                     if not _sqlv_notes:
                         st.write("②c Reading what each SQL View's query returns on the target…")
-                    _srcs = [x for x in sql_sources(_tsql) if x["catalog"] and x["schema"]]
+                    # One read per distinct table: a self-join names the same table twice, and
+                    # reading it twice only doubled the query and any error it raised.
+                    _by_fqn = {}
+                    for x in sql_sources(_tsql):
+                        if x["catalog"] and x["schema"]:
+                            _by_fqn.setdefault((x["catalog"].lower(), x["schema"].lower(),
+                                                x["table"].lower()), []).append(x)
                     _dbg = []
                     try:
                         from services.databricks_direct import hive_column_cases
                         _reads = hive_column_cases(
                             _dbx_host, _dbx_wh, _dbx_tok,
-                            [{"name": f"{_vk}::{x['index']}", "database": x["catalog"],
-                              "schema": x["schema"], "table": x["table"]} for x in _srcs],
+                            [{"name": f"{_vk}::{n}", "database": xs[0]["catalog"],
+                              "schema": xs[0]["schema"], "table": xs[0]["table"]}
+                             for n, xs in enumerate(_by_fqn.values())],
                             opt_env("TS_PROXY"), debug=_dbg)
                     except Exception as _e:
                         _reads = {}
                         _note["errors"].append(str(_e)[:200])
-                    _note["errors"] += [f"{d.get('fqn')}: {d.get('error') or d.get('state')}"
-                                        for d in _dbg if d.get("state") != "SUCCEEDED"]
-                    _r = output_columns(_tsql, lambda ix: _reads.get(f"{_vk}::{ix}"))
-                    _note.update(untraced=_r["untraced"], missing=_r["missing"], read=True)
+                    _ix_cols = {x["index"]: _reads.get(f"{_vk}::{n}")
+                                for n, xs in enumerate(_by_fqn.values()) for x in xs}
+                    _note["errors"] = list(dict.fromkeys(
+                        _note["errors"] + [f"{d.get('fqn')}: {d.get('error') or d.get('state')}"
+                                           for d in _dbg if d.get("state") != "SUCCEEDED"]))
+                    _r = output_columns(_tsql, lambda ix: _ix_cols.get(ix))
+                    _note.update(untraced=_r["untraced"], missing=_r["missing"], read=True,
+                                 checked=_r["checked"], unchecked=_r["unchecked"])
                     if _r["complete"]:
-                        _hive[_vk] = dict(_r["outputs"])
+                        # The names the query returns are known, so recasing can use them...
                         column_case_map.setdefault(_vk, {}).update(_r["outputs"])
+                    if _r["checked"]:
+                        # ...but the view only counts as read from the warehouse when every table
+                        # its columns come from was read there. Otherwise a named column from an
+                        # unread table would pass the missing-column check unseen.
+                        _hive[_vk] = dict(_r["outputs"])
                 _sqlv_notes[_v["name"]] = _note
             st.session_state._sqlv_notes = _sqlv_notes
             st.session_state._column_case_map = column_case_map
@@ -2961,10 +2984,18 @@ elif step == 2:
             st.divider()
 
         # ── Read the SOURCE warehouse (columns, casing, types) in one pass ──
+        # This read covers the promotion's own tables. When its only tables are SQL Views there is
+        # nothing for it to read (their queries are checked on the source just above), and an
+        # empty read must not be reported as a failure.
+        _views_only = (not _source_table_coords()
+                       and bool(_sql_view_docs(st.session_state.get("_source_raw_items") or [])))
         _sh, _sb = st.columns([3, 2])
         with _sh:
             st.markdown("**Source warehouse audit**")
-            if st.session_state.get("_source_col_map"):
+            if _views_only:
+                st.caption("Nothing to read here: this promotion's only tables are SQL Views, and "
+                           "their queries are checked on the source above.")
+            elif st.session_state.get("_source_col_map"):
                 # Counted against THIS promotion's tables, not the read as it was taken: Select
                 # Assets can change the promotion set after a read, and the bare count then
                 # described a different set of tables.
@@ -2985,7 +3016,7 @@ elif step == 2:
                            "columns the source no longer has, type drift, and casing. Everything is "
                            "flagged for approval — nothing changes automatically.")
         with _sb:
-            if st.button("🔌 Read source warehouse", disabled=not transformed_items,
+            if st.button("🔌 Read source warehouse", disabled=not transformed_items or _views_only,
                          help="Reads the source warehouse (source DBX creds, falling back to target "
                               "for now) and diffs the promotion: absent columns, casing, types."):
                 with st.status("Reading the source warehouse (columns, casing, types)… a cold "
@@ -3010,7 +3041,9 @@ elif step == 2:
 
         _src_ran = "_source_col_map" in st.session_state    # a read has happened this session
         _src_map = st.session_state.get("_source_col_map") or {}
-        if not _src_map:
+        if _views_only:
+            pass
+        elif not _src_map:
             if not _src_ran:
                 st.caption("The source read hasn't run yet — click **Read source warehouse** to surface "
                            "columns the source no longer has, type drift, and casing that needs recasing.")
@@ -3386,9 +3419,18 @@ elif step == 3:
         # and only duplicated what already happens. The one explicit warehouse action left is the
         # SOURCE check further down, which is the only warehouse we cannot see any other way.
         if st.session_state.get("_warehouse_col_map"):
-            st.caption(f"✅ Target warehouse columns read at export for "
-                       f"{len(st.session_state['_warehouse_col_map'])} table(s) — missing-column "
-                       "checks below are warehouse-verified.")
+            # A SQL View is in the map only when every table its query reads was read on the
+            # target, so count the two apart: "4 table(s)" for four views whose reads all failed
+            # read as if four tables had been checked.
+            _wmap = st.session_state["_warehouse_col_map"]
+            _vkeys = {str(k).strip().lower() for k in (st.session_state.get("_sqlv_notes") or {})}
+            _nv = sum(1 for k in _wmap if str(k).strip().lower() in _vkeys)
+            _nt = len(_wmap) - _nv
+            st.caption("✅ Target warehouse columns read at export for "
+                       + " and ".join(p for p in (
+                           f"{_nt} table(s)" if _nt else "",
+                           f"{_nv} SQL view(s)" if _nv else "") if p)
+                       + " — missing-column checks below are warehouse-verified for these.")
 
         # Table shape at a glance: how many columns the promotion CARRIES vs how many the target's
         # MODEL currently has (the logical table on test). This is the "what changes in the model"
@@ -5430,10 +5472,15 @@ elif step == 3:
                 _views = _sql_view_docs(st.session_state.get("transformed_items", []))
 
                 def _owner(f):
-                    # The validate header often says "unknown": name the view whose declared
-                    # columns these are, when exactly one view has them all.
+                    # The validate header often says "unknown": name the view whose query the
+                    # error quotes, else the one whose declared columns these are, when exactly
+                    # one view has them all.
                     if f.get("object") and f["object"] != "unknown":
                         return f["object"]
+                    _by_sql = sql_view_for_failure(
+                        f.get("error", ""), {n: v.get("sql_query") for n, v in _views.items()})
+                    if _by_sql:
+                        return _by_sql
                     cols = set(f.get("columns") or [])
                     hits = [n for n, v in _views.items() if cols and cols <= {
                         c.get("sql_output_column") for c in v.get("sql_view_columns") or []}]
@@ -5450,7 +5497,11 @@ elif step == 3:
                                "its own SQL for the target in the SQL Views panel at the top.")
                 for _f in sqlv_fail:
                     st.markdown(f"**{_owner(_f)}**: its query failed on the target.")
-                    st.code(_humanize(_f.get("error", "")), language=None)
+                    try:   # wrap_lines needs Streamlit 1.39+; requirements allow older
+                        st.code(sql_failure_reason(_f.get("error", "")), language=None,
+                                wrap_lines=True)
+                    except TypeError:
+                        st.code(sql_failure_reason(_f.get("error", "")), language=None)
                 if sqlv_fail:
                     st.caption("Compare the query as it ships in the SQL Views panel at the top. A "
                                "catalog, schema, table or column the target doesn't have is the usual "
